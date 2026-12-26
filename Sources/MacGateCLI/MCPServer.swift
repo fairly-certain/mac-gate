@@ -9,6 +9,7 @@ import Foundation
 final class MCPServer {
     private struct CapabilitySnapshot {
         var online: Bool
+        var daemonVersion: String
         var hostName: String
         var transportLabel: String
         var endpoint: String
@@ -88,6 +89,7 @@ final class MCPServer {
         } catch {
             let snap = CapabilitySnapshot(
                 online: false,
+                daemonVersion: "0.2.0",
                 hostName: "Mac",
                 transportLabel: transportLabel,
                 endpoint: baseConfig.endpoint,
@@ -114,6 +116,8 @@ final class MCPServer {
     ) -> CapabilitySnapshot {
         let rawHost = (status["host_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostName = (rawHost?.isEmpty == false) ? rawHost! : "Mac"
+        let rawVer = (status["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let daemonVersion = (rawVer?.isEmpty == false) ? rawVer! : "0.2.0"
 
         var permissions: [String: String] = [:]
         if let rawPerms = status["permissions"] as? [String: Any] {
@@ -143,6 +147,7 @@ final class MCPServer {
 
         return CapabilitySnapshot(
             online: true,
+            daemonVersion: daemonVersion,
             hostName: hostName,
             transportLabel: transportLabel,
             endpoint: endpoint,
@@ -363,7 +368,7 @@ final class MCPServer {
                 ],
                 "serverInfo": [
                     "name": "macgate",
-                    "version": "0.2.0"
+                    "version": snapshot.daemonVersion
                 ],
                 "instructions": Self.buildInstructions(for: snapshot)
             ]
@@ -476,15 +481,15 @@ final class MCPServer {
         let timeout: Double
         do {
             if name == "macgate_audio_record" {
-                let secs = try Self.optDouble(args, key: "seconds", default: 3.0)
-                timeout = max(30.0, secs + 15.0)
+                let secs = min(max(0.0, try Self.optDouble(args, key: "seconds", default: 3.0)), 60.0)
+                timeout = max(30.0, secs + 45.0)
             } else if name == "macgate_automation_run" {
-                let secs = try Self.optDouble(args, key: "timeout_s", default: 10.0)
-                timeout = max(30.0, secs + 10.0)
+                let secs = min(max(0.0, try Self.optDouble(args, key: "timeout_s", default: 10.0)), 60.0)
+                timeout = max(30.0, secs + 40.0)
             } else if name == "macgate_ax_type" {
                 let text = (args["text"] as? String) ?? ""
-                let delayMs = max(0, try Self.optInt(args, key: "delay_ms", default: 4))
-                timeout = max(30.0, Double(text.count) * (Double(delayMs) + 5.0) / 1000.0 + 15.0)
+                let delayMs = min(max(0, try Self.optInt(args, key: "delay_ms", default: 4)), 100)
+                timeout = min(180.0, max(30.0, Double(text.count) * (Double(delayMs) + 5.0) / 1000.0 + 45.0))
             } else if name == "macgate_pick_file" {
                 timeout = max(baseConfig.timeoutSeconds, 120.0)
             } else {

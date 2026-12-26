@@ -218,6 +218,18 @@ private final class GateRouterCore: Sendable {
             throw err
         }
 
+        if let preCheckError = await preApprovalPolicyError(op: request.op, params: params, caller: effectiveCaller) {
+            emitLogAndAudit(
+                ok: false,
+                detail: preCheckError.code,
+                errorCode: preCheckError.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw preCheckError
+        }
+
         if let approvalScopes = effectiveCaller.requireApprovalScopes,
            !approvalScopes.isEmpty,
            ScopePolicy.allows(grantedScopes: approvalScopes, required: requiredScope) {
@@ -292,6 +304,108 @@ private final class GateRouterCore: Sendable {
             )
             throw GateError(code: "internal_error", message: error.localizedDescription)
         }
+    }
+
+    private func preApprovalPolicyError(
+        op: String,
+        params: [String: JSONValue],
+        caller: CallerIdentity
+    ) async -> GateError? {
+        if let allowedApps = caller.allowedApps {
+            switch op {
+            case "automation.run":
+                return GateError(
+                    code: "scope_denied",
+                    message: "automation.run is blocked on tokens with allowed_apps because AppleScript can invoke shell commands or other applications"
+                )
+            case "screen.stream.start":
+                return GateError(
+                    code: "scope_denied",
+                    message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
+                )
+            case "screen.snap":
+                guard let wid = params["window_id"]?.intValue.flatMap({ UInt32(exactly: $0) }) else {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Full-display screen.snap is blocked when token restricts allowed_apps; specify window_id"
+                    )
+                }
+                if let owner = try? await screenProvider.windowOwner(windowID: wid),
+                   !ScopePolicy.allowsApp(
+                       allowedApps: allowedApps,
+                       appName: owner.appName,
+                       bundleID: owner.bundleID
+                   ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Window owner is outside this token's allowed_apps"
+                    )
+                }
+            case "ax.focused", "ax.type", "ax.hotkey":
+                let front = accessibilityProvider.frontmostAppInfo()
+                if front == nil || !ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: front?.appName,
+                    bundleID: front?.bundleID
+                ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
+                }
+            case "ax.click":
+                if let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue {
+                    let atPoint = accessibilityProvider.appInfo(atPoint: x, y: y)
+                    if atPoint == nil || !ScopePolicy.allowsApp(
+                        allowedApps: allowedApps,
+                        appName: atPoint?.appName,
+                        bundleID: atPoint?.bundleID
+                    ) {
+                        return GateError(
+                            code: "scope_denied",
+                            message: "Target at (\(x), \(y)) is outside this token's allowed_apps"
+                        )
+                    }
+                }
+            case "ax.action":
+                let explicitPID = params["pid"]?.intValue.flatMap { Int32(exactly: $0) }
+                let targetApp: AppTargetInfo?
+                if let explicitPID {
+                    targetApp = accessibilityProvider.appInfo(forPID: explicitPID)
+                } else {
+                    targetApp = accessibilityProvider.frontmostAppInfo()
+                }
+                if targetApp == nil || !ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: targetApp?.appName,
+                    bundleID: targetApp?.bundleID
+                ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Target app is outside this token's allowed_apps"
+                    )
+                }
+            default:
+                break
+            }
+        }
+
+        if let allowedPaths = caller.allowedPaths {
+            switch op {
+            case "files.open", "files.read", "files.list":
+                if let path = params["path"]?.stringValue,
+                   !ScopePolicy.allowsPath(allowedPaths: allowedPaths, targetPath: path) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Path is outside this token's allowed_paths"
+                    )
+                }
+            default:
+                break
+            }
+        }
+
+        return nil
     }
 
     private func dispatch(

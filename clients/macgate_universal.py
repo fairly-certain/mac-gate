@@ -1126,16 +1126,16 @@ class DynamicMCPServer:
         try:
             timeout = 30.0
             if name == "macgate_audio_record":
-                secs = _opt_float(args, "seconds", 3.0)
-                timeout = max(30.0, secs + 15.0)
+                secs = min(max(0.0, _opt_float(args, "seconds", 3.0)), 60.0)
+                timeout = max(30.0, secs + 45.0)
             elif name == "macgate_automation_run":
-                secs = _opt_float(args, "timeout_s", 10.0)
-                timeout = max(30.0, secs + 10.0)
+                secs = min(max(0.0, _opt_float(args, "timeout_s", 10.0)), 60.0)
+                timeout = max(30.0, secs + 40.0)
             elif name == "macgate_ax_type":
                 raw_text = args.get("text")
                 text_len = len(raw_text) if isinstance(raw_text, str) else 0
-                delay_ms = max(0.0, _opt_float(args, "delay_ms", 4.0))
-                timeout = max(30.0, text_len * (delay_ms + 5.0) / 1000.0 + 15.0)
+                delay_ms = min(max(0.0, _opt_float(args, "delay_ms", 4.0)), 100.0)
+                timeout = min(180.0, max(30.0, text_len * (delay_ms + 5.0) / 1000.0 + 45.0))
             elif name == "macgate_pick_file":
                 timeout = 120.0
 
@@ -1382,12 +1382,17 @@ class DynamicMCPServer:
             if method == "initialize":
                 client_version = str(params.get("protocolVersion") or "2024-11-05")
                 st = self._refresh_status()
+                server_ver = VERSION
+                if isinstance(st, dict):
+                    raw_ver = str(st.get("version") or "").strip()
+                    if raw_ver:
+                        server_ver = raw_ver
                 self._write_result(
                     req_id,
                     {
                         "protocolVersion": client_version,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "macgate", "version": VERSION},
+                        "serverInfo": {"name": "macgate", "version": server_ver},
                         "instructions": self._build_instructions(st),
                     },
                 )
@@ -1891,7 +1896,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     raise MacGateUsageError(f"Unknown ax type argument: {a}")
                 i += 1
-            raw, _ = client.request("ax.type", params)
+            delay_ms = max(0, min(100, int(params.get("delay_ms", 4))))
+            type_timeout = min(180.0, max(30.0, len(args[2]) * (delay_ms + 5.0) / 1000.0 + 45.0))
+            raw, _ = client.request("ax.type", params, timeout=type_timeout)
             _print_json(raw)
             return 0
         if sub == "hotkey":

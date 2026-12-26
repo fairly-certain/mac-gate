@@ -64,6 +64,7 @@ public final class PickerProvider: @unchecked Sendable {
             }
             if shouldCancel {
                 source.cancel()
+                source.resume()
             } else {
                 source.resume()
             }

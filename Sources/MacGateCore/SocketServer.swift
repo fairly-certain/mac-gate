@@ -526,7 +526,8 @@ private final class ClientConnection: @unchecked Sendable {
     private var stopping = false
     private var fdClosed = false
     private var activeStream: StreamAttachment?
-    private var eventPending: [Data] = []
+    private var eventPending: [(generation: UInt64, data: Data)] = []
+    private var eventGeneration: UInt64 = 0
     private var consecutiveDrops = 0
     private var drainScheduled = false
     private var eventsDead = false
@@ -560,17 +561,17 @@ private final class ClientConnection: @unchecked Sendable {
         stateLock.lock()
         let alreadyStopping = stopping
         stopping = true
-        let closed = fdClosed
+        if !alreadyStopping && !fdClosed {
+            _ = shutdown(fd, SHUT_RDWR)
+        }
         stateLock.unlock()
 
         eventLock.lock()
         eventsDead = true
+        eventGeneration &+= 1
         eventPending.removeAll()
         eventLock.unlock()
 
-        if !alreadyStopping && !closed {
-            _ = shutdown(fd, SHUT_RDWR)
-        }
         stopStreamOnce()
     }
 
@@ -586,6 +587,7 @@ private final class ClientConnection: @unchecked Sendable {
         stateLock.unlock()
 
         previous?.stop()
+        invalidateStreamEvents()
     }
 
     func stopStreamOnce() {
@@ -595,6 +597,21 @@ private final class ClientConnection: @unchecked Sendable {
         stateLock.unlock()
 
         stream?.stop()
+        invalidateStreamEvents()
+    }
+
+    func currentEventGeneration() -> UInt64 {
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        return eventGeneration
+    }
+
+    func invalidateStreamEvents() {
+        eventLock.lock()
+        eventGeneration &+= 1
+        eventPending.removeAll()
+        consecutiveDrops = 0
+        eventLock.unlock()
     }
 
     func closeFDOnce() {
@@ -608,6 +625,7 @@ private final class ClientConnection: @unchecked Sendable {
 
         eventLock.lock()
         eventsDead = true
+        eventGeneration &+= 1
         eventPending.removeAll()
         eventLock.unlock()
 
@@ -620,9 +638,8 @@ private final class ClientConnection: @unchecked Sendable {
             return
         }
         fdClosed = true
-        stateLock.unlock()
-
         close(fd)
+        stateLock.unlock()
     }
 
     func sendResponse(
@@ -676,13 +693,13 @@ private final class ClientConnection: @unchecked Sendable {
             gate.discard()
             return false
         }
-        gate.arm()
+        gate.arm(generation: currentEventGeneration())
         return true
     }
 
-    func sendEvent(_ line: Data) -> Bool {
+    func sendEvent(_ line: Data, generation: UInt64) -> Bool {
         var shouldStop = false
-        let accepted = enqueueEventsLocked([line], shouldStop: &shouldStop)
+        let accepted = enqueueEventsLocked([line], generation: generation, shouldStop: &shouldStop)
         if shouldStop {
             requestStop()
         }
@@ -691,15 +708,19 @@ private final class ClientConnection: @unchecked Sendable {
 
     /// Enqueues a batch of pre-buffered events without calling `requestStop()` while the caller
     /// holds its own lock; returns `true` if the caller must call `requestStop()` after unlocking.
-    fileprivate func enqueueEventsDeferredStop(_ lines: [Data]) -> Bool {
+    fileprivate func enqueueEventsDeferredStop(_ lines: [Data], generation: UInt64) -> Bool {
         var shouldStop = false
-        _ = enqueueEventsLocked(lines, shouldStop: &shouldStop)
+        _ = enqueueEventsLocked(lines, generation: generation, shouldStop: &shouldStop)
         return shouldStop
     }
 
-    private func enqueueEventsLocked(_ lines: [Data], shouldStop: inout Bool) -> Bool {
+    private func enqueueEventsLocked(
+        _ lines: [Data],
+        generation: UInt64,
+        shouldStop: inout Bool
+    ) -> Bool {
         eventLock.lock()
-        if eventsDead {
+        if eventsDead || generation != eventGeneration {
             eventLock.unlock()
             return false
         }
@@ -722,7 +743,7 @@ private final class ClientConnection: @unchecked Sendable {
                     return false
                 }
             }
-            eventPending.append(line)
+            eventPending.append((generation: generation, data: line))
         }
 
         if !eventPending.isEmpty && !drainScheduled {
@@ -743,8 +764,13 @@ private final class ClientConnection: @unchecked Sendable {
                 eventLock.unlock()
                 return
             }
-            let line = eventPending.removeFirst()
+            let item = eventPending.removeFirst()
+            let currentGen = eventGeneration
             eventLock.unlock()
+
+            if item.generation != currentGen {
+                continue
+            }
 
             if isStopping {
                 eventLock.lock()
@@ -756,11 +782,19 @@ private final class ClientConnection: @unchecked Sendable {
             }
 
             writeLock.lock()
+            eventLock.lock()
+            let stillValid = !eventsDead && item.generation == eventGeneration
+            eventLock.unlock()
+
             let ok: Bool
+            if !stillValid {
+                writeLock.unlock()
+                continue
+            }
             if isStopping {
                 ok = false
             } else {
-                ok = SocketServer.writeAllLocked(fd: fd, data: line)
+                ok = SocketServer.writeAllLocked(fd: fd, data: item.data)
             }
             writeLock.unlock()
 
@@ -826,6 +860,7 @@ private final class RequestEventGate: @unchecked Sendable {
     private weak var connection: ClientConnection?
     private let lock = NSLock()
     private var state: State = .buffering
+    private var armedGeneration: UInt64 = 0
     private var pending: [Data] = []
 
     init(connection: ClientConnection) {
@@ -850,15 +885,16 @@ private final class RequestEventGate: @unchecked Sendable {
             return true
         case .open:
             let conn = connection
+            let gen = armedGeneration
             lock.unlock()
-            return conn?.sendEvent(line) ?? false
+            return conn?.sendEvent(line, generation: gen) ?? false
         case .discarded:
             lock.unlock()
             return false
         }
     }
 
-    func arm() {
+    func arm(generation: UInt64) {
         var shouldStop = false
         var connToStop: ClientConnection?
 
@@ -868,10 +904,11 @@ private final class RequestEventGate: @unchecked Sendable {
             return
         }
         state = .open
+        armedGeneration = generation
         let items = pending
         pending.removeAll()
         if !items.isEmpty, let conn = connection {
-            shouldStop = conn.enqueueEventsDeferredStop(items)
+            shouldStop = conn.enqueueEventsDeferredStop(items, generation: generation)
             if shouldStop {
                 connToStop = conn
             }

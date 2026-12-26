@@ -517,7 +517,12 @@ final class SocketClient {
     }
 
     private func applyTimeout(sock: Int32, seconds: Double) {
-        let clamped = max(0.05, seconds)
+        let clamped: Double
+        if seconds.isFinite {
+            clamped = min(max(0.05, seconds), 600.0)
+        } else {
+            clamped = 30.0
+        }
         let whole = Int(clamped)
         let usec = Int32((clamped - Double(whole)) * 1_000_000.0)
         var tv = timeval(tv_sec: whole, tv_usec: usec)

@@ -590,7 +590,7 @@ private func runCLI() throws -> Int32 {
                 i += 1
             }
             let delayMs = (params["delay_ms"] as? Int) ?? 4
-            let needed = Double(text.count) * (Double(max(0, delayMs)) + 5.0) / 1000.0 + 15.0
+            let needed = min(180.0, Double(text.count) * (Double(max(0, delayMs)) + 5.0) / 1000.0 + 45.0)
             client.setTimeout(seconds: max(config.timeoutSeconds, needed))
             let reply = try client.request(op: "ax.type", params: params)
             try printJSON(reply.result)

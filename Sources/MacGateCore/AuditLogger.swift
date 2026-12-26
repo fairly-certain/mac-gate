@@ -103,7 +103,7 @@ public final class AuditLogger: @unchecked Sendable {
         }
 
         if written < line.count {
-            needsLeadingNewline = (written > 0)
+            needsLeadingNewline = needsLeadingNewline || (written > 0)
             let errMsg = writeErrno != 0 ? String(cString: strerror(writeErrno)) : "short write"
             recordFailure("write failed (\(written)/\(line.count) bytes): \(errMsg)")
         } else {
