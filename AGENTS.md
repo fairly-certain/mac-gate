@@ -1,16 +1,17 @@
 # MacGate (`fairly-certain/mac-gate`)
 
-Single signed macOS menu-bar gateway (`MacGate.app`) that holds macOS privacy (TCC) grants once and brokers scoped access to Camera, Microphone, System Audio, Screen Recording, Accessibility, Automation, and Files for local tools, AI agents (MCP), and Tailscale-connected remote machines.
+Single signed macOS menu-bar gateway (`MacGate.app`) that holds macOS privacy (TCC) grants once and brokers scoped access to Camera, Microphone, System Audio, Screen Recording, Accessibility, Automation, Powerbox file picker, and Files for local tools, AI agents (MCP), and Tailscale-connected remote machines.
 
 ## Repo Layout
 
-- `Sources/MacGateCore/`: Swift 6 core library (`PeerAuth`, `TokenStore`, `SocketServer`, `HTTPBridgeServer`, `TailscaleHelper`, `ShmRingBuffer`, `CameraProvider`, `ScreenProvider`, `AudioProvider`, `AccessibilityProvider`, `AutomationProvider`, `FilesProvider`, `LoginItemManager`, `GateRouter`).
+- `Sources/MacGateCore/`: Swift 6 core library (`PeerAuth`, `TokenStore`, `ApprovalGate`, `AuditLogger`, `PickerProvider`, `SocketServer`, `HTTPBridgeServer`, `TailscaleHelper`, `ShmRingBuffer`, `CameraProvider`, `ScreenProvider`, `AudioProvider`, `AccessibilityProvider`, `AutomationProvider`, `FilesProvider`, `LoginItemManager`, `GateRouter`).
 - `Sources/MacGate/`: SwiftUI `MenuBarExtra` host app (`MacGate.app`).
-- `Sources/MacGateCLI/`: Standalone Swift CLI (`macgate-cli` product, installed as `macgate`) with local Unix socket, Tailscale HTTPS, node discovery, and dynamic MCP stdio server (`macgate mcp`).
+- `Sources/MacGateCLI/`: Standalone Swift CLI (`macgate-cli` product, installed as `macgate`) with local Unix socket, Tailscale HTTPS, node discovery, `init` doctor, and dynamic MCP stdio server (`macgate mcp`).
 - `Sources/DirectVsGateTest/`: Standalone Swift test binary proving direct vs MacGate access (Team-ID auth and Seatbelt `sandbox-exec`).
 - `clients/macgate_universal.py`: Zero-dependency Python 3 CLI and dynamic MCP stdio server for Linux and macOS.
-- `clients/test_*.py` and `scripts/run-tests.sh`: End-to-end verification suites.
-- `PROTOCOL.md`: Wire framing, shared-memory ring buffer binary layout, HTTP bridge security rules, scope policy, and discovery order.
+- `clients/test_*.py` and `scripts/run-tests.sh`: End-to-end verification suites (Phases 1–4).
+- `scripts/macgate-sandbox-env.sh`, `scripts/package-release.sh`, `packaging/macgate.rb.tmpl`: Ephemeral sandbox helper and signed/notarised release + Homebrew cask packaging.
+- `PROTOCOL.md` & `SECURITY.md`: Wire framing, shared-memory ring buffer binary layout, HTTP bridge security rules, scope policy, approval gates, and threat model.
 
 ## Primary Checks
 

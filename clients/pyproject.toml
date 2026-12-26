@@ -1,7 +1,7 @@
 [project]
 name = "macgate-clients"
-version = "0.1.0"
-description = "Test clients for the MacGate Unix domain socket gateway"
+version = "0.2.0"
+description = "Python client library and end-to-end test suites for MacGate"
 requires-python = ">=3.12"
 dependencies = [
     "loguru>=0.7",

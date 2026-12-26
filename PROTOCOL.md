@@ -115,7 +115,7 @@ For slot `i`, offset = `header_bytes + i * slot_bytes`. Contains `height` rows o
 - `camera.stream.start`: params `{ "device_id"?: string, "width"?: int, "height"?: int, "fps"?: int }`. Returns `has_fd: true` shm ring buffer + NDJSON frame events. Scope: `camera:stream` (or `camera`).
 - `screen.displays`: returns displays (`display_id`, `width`, `height`) and visible windows (`window_id`, `title`, `app_name`, `bundle_id`, `pid`, `frame`). Scope: `screen:snap` (or `screen`).
 - `screen.snap`: params `{ "display_id"?: int, "window_id"?: int, "format"?: "png"|"jpeg", "quality"?: number }`. Returns image bytes in binary tail (`binary_len > 0`) and metadata (`width`, `height`, `format`, `capture_ms`). Scope: `screen:snap` (or `screen`).
-- `screen.stream.start`: params `{ "display_id"?: int, "width"?: int, "height"?: int, "fps"?: int }`. Returns `has_fd: true` shm ring buffer + NDJSON frame events. Scope: `screen:stream` (or `screen`).
+- `screen.stream.start`: params `{ "display_id"?: int, "width"?: int, "height"?: int, "fps"?: int }`. Returns `has_fd: true` shm ring buffer + NDJSON frame events. Passing `window_id` returns `invalid_params` (only full-display streaming is supported). Scope: `screen:stream` (or `screen`).
 - `audio.devices`: lists available audio input devices (`id`, `name`, `channels`). Scope: `audio:mic` (or `audio`).
 - `audio.record`: params `{ "source"?: "mic"|"system" (default "mic"), "seconds"?: number (0.2..60, default 3.0), "sample_rate"?: int (8000..48000, default 16000 for mic / 48000 for system) }`. Returns 16-bit PCM WAV bytes in binary tail (`binary_len > 0`) and metadata (`source`, `duration_s`, `sample_rate`, `channels`, `bits_per_sample`, `rms_db`, `peak_db`, `capture_ms`). Scope: `audio:mic` or `audio:system` (or `audio`).
 - `ax.focused`: params `{ "max_depth"?: int (default 4), "max_nodes"?: int (default 80) }`. Returns frontmost app, focused window, focused element, and bounded UI tree. Scope: `ax:read` (or `ax`).
@@ -190,10 +190,10 @@ Loopback-only HTTP/1.1 adapter (`127.0.0.1:7337` by default, configurable in `co
 - `name`: string (required)
 - `scopes`: `[string]` (required; includes new `"pick"` scope for Powerbox file picker)
 - `allowed_paths`: `[string]?` (canonical path prefix restriction for `files.*`)
-- `allowed_apps`: `[string]?` (case-insensitive bundle ID or app display name restriction for `screen.*`, `ax.*`, and `automation.run`; when set, full-display `screen.snap` and `screen.stream.start` are denied and `screen.snap` requires a `window_id` owned by an allowed app)
+- `allowed_apps`: `[string]?` (case-insensitive bundle ID or app display name restriction for `screen.*` and `ax.*`; when set, full-display `screen.snap`, `screen.stream.start`, and `automation.run` are denied with `scope_denied`, and `screen.snap` requires a `window_id` owned by an allowed app)
 - `ttl_seconds`: `int?` (`1...31536000`, sets `expires_at`)
-- `max_uses`: `int?` (`1...1000000`, counts non-`status` requests atomically; exhausted tokens return `unauthorized`)
-- `require_approval`: `[string]?` (scopes requiring interactive `LAContext` Touch ID / Watch / password approval before execution; denial returns `error.code = "approval_denied"`, HTTP `403`)
+- `max_uses`: `int?` (`1...1000000`, counts non-`status` / non-`stream.stop` requests atomically; exhausted tokens return `unauthorized`)
+- `require_approval`: `[string]?` (scopes requiring interactive `LAContext` Touch ID / Watch / password approval before execution; `status` is exempt, policy/target validation runs before prompting, and denial returns `error.code = "approval_denied"`, HTTP `403`)
 
 ### New Operations
 - `audit.tail`: Admin-only (`*` scope). Params `{ "limit"?: int (1..500, default 50) }`. Returns `{ "path": string, "entries": [AuditReceipt] }`. Audit receipts are written as redacted JSONL (`0600`) to `~/Library/Application Support/mac-gate/audit.jsonl` (rotated at 5 MiB to `audit.jsonl.1`) and never log raw tokens, frames, typed text, or AppleScript source.
