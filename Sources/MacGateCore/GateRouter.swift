@@ -1,0 +1,930 @@
+import AppKit
+import Foundation
+import os
+
+public enum SettingsPane: String, CaseIterable, Sendable {
+    case camera
+    case microphone
+    case screenRecording
+    case accessibility
+    case fullDiskAccess
+
+    public var urlString: String {
+        switch self {
+        case .camera:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        case .microphone:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        case .screenRecording:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        case .accessibility:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case .fullDiskAccess:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+        }
+    }
+}
+
+/// Retains a shared-memory ring buffer alive across the lifetime of an active stream
+/// even if `ShmRingBuffer` itself is not declared `Sendable`.
+private final class RingLifetimeHolder: @unchecked Sendable {
+    let ring: ShmRingBuffer
+
+    init(_ ring: ShmRingBuffer) {
+        self.ring = ring
+    }
+}
+
+private struct HTTPBridgeState: Sendable {
+    var enabled: Bool
+    var port: UInt16
+    var tailscaleURL: String?
+}
+
+private final class GateRouterCore: Sendable {
+    private static let version = "0.2.0"
+
+    let authenticator: PeerAuthenticator
+    let cameraProvider: CameraProvider
+    let audioProvider: AudioProvider
+    let screenProvider: ScreenProvider
+    let accessibilityProvider: AccessibilityProvider
+    let automationProvider: AutomationProvider
+    let filesProvider: FilesProvider
+    let loginItemManager: LoginItemManager
+    let tailscaleHelper: TailscaleHelper
+    let httpBridgeEnabled: Bool
+    let httpBridgePort: UInt16?
+    let httpBridgeStateLock: OSAllocatedUnfairLock<HTTPBridgeState>
+    let pauseLock: OSAllocatedUnfairLock<Bool>
+    let onLog: @Sendable (RequestLogEntry) -> Void
+    let onStreamCountChange: @Sendable () -> Void
+    let onTokensChange: @Sendable () -> Void
+
+    init(
+        authenticator: PeerAuthenticator,
+        cameraProvider: CameraProvider,
+        audioProvider: AudioProvider,
+        screenProvider: ScreenProvider,
+        accessibilityProvider: AccessibilityProvider,
+        automationProvider: AutomationProvider,
+        filesProvider: FilesProvider,
+        loginItemManager: LoginItemManager,
+        tailscaleHelper: TailscaleHelper,
+        httpBridgeEnabled: Bool,
+        httpBridgePort: UInt16?,
+        httpBridgeStateLock: OSAllocatedUnfairLock<HTTPBridgeState>,
+        pauseLock: OSAllocatedUnfairLock<Bool>,
+        onLog: @escaping @Sendable (RequestLogEntry) -> Void,
+        onStreamCountChange: @escaping @Sendable () -> Void,
+        onTokensChange: @escaping @Sendable () -> Void
+    ) {
+        self.authenticator = authenticator
+        self.cameraProvider = cameraProvider
+        self.audioProvider = audioProvider
+        self.screenProvider = screenProvider
+        self.accessibilityProvider = accessibilityProvider
+        self.automationProvider = automationProvider
+        self.filesProvider = filesProvider
+        self.loginItemManager = loginItemManager
+        self.tailscaleHelper = tailscaleHelper
+        self.httpBridgeEnabled = httpBridgeEnabled
+        self.httpBridgePort = httpBridgePort
+        self.httpBridgeStateLock = httpBridgeStateLock
+        self.pauseLock = pauseLock
+        self.onLog = onLog
+        self.onStreamCountChange = onStreamCountChange
+        self.onTokensChange = onTokensChange
+    }
+
+    func snapshotPermissions() -> PermissionSnapshot {
+        PermissionSnapshot(
+            camera: cameraProvider.permissionStatus(),
+            microphone: audioProvider.micPermissionStatus(),
+            screenRecording: screenProvider.permissionStatus(),
+            accessibility: accessibilityProvider.permissionStatus(),
+            fullDiskAccess: filesProvider.fullDiskAccessStatus()
+        )
+    }
+
+    func handle(
+        request: GateRequest,
+        caller: CallerIdentity,
+        writer: StreamEventWriter
+    ) async throws -> RouteResult {
+        let startNs = MonotonicClock.uptimeNanoseconds()
+        let isPaused = pauseLock.withLock { $0 }
+
+        func elapsedMs() -> Double {
+            let now = MonotonicClock.uptimeNanoseconds()
+            return Double(now >= startNs ? now - startNs : 0) / 1_000_000.0
+        }
+
+        func emitLog(ok: Bool, detail: String, authMethod: AuthMethod, tokenName: String?) {
+            let entry = RequestLogEntry(
+                op: request.op,
+                callerName: caller.processName,
+                callerPID: caller.pid,
+                authMethod: authMethod,
+                tokenName: tokenName,
+                ok: ok,
+                detail: detail,
+                durationMs: elapsedMs()
+            )
+            onLog(entry)
+        }
+
+        if isPaused {
+            let err = GateError(code: "paused", message: "MacGate is paused")
+            emitLog(ok: false, detail: err.code, authMethod: caller.authMethod, tokenName: caller.tokenName)
+            throw err
+        }
+
+        let effectiveCaller = authenticator.authorize(caller: caller, providedToken: request.token)
+        if effectiveCaller.authMethod == .denied {
+            let err = GateError(code: "unauthorized", message: "Caller is not authorized")
+            emitLog(ok: false, detail: err.code, authMethod: .denied, tokenName: nil)
+            throw err
+        }
+
+        let params = request.params ?? [:]
+        let requiredScope = ScopePolicy.requiredScope(for: request.op, params: params)
+        if !ScopePolicy.allows(grantedScopes: effectiveCaller.grantedScopes, required: requiredScope) {
+            let err = GateError(code: "scope_denied", message: "Token lacks required scope '\(requiredScope)'")
+            emitLog(
+                ok: false,
+                detail: err.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName
+            )
+            throw err
+        }
+
+        do {
+            let routeResult = try await dispatch(
+                op: request.op,
+                params: params,
+                caller: effectiveCaller,
+                isPaused: isPaused,
+                writer: writer
+            )
+            let detail = routeResult.fdToTransfer != nil
+                ? "fd"
+                : (routeResult.binaryPayload.map { "\($0.count) B" } ?? "ok")
+            emitLog(
+                ok: true,
+                detail: detail,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName
+            )
+            return routeResult
+        } catch let error as GateError {
+            emitLog(
+                ok: false,
+                detail: error.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName
+            )
+            throw error
+        } catch {
+            emitLog(
+                ok: false,
+                detail: "internal_error",
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName
+            )
+            throw GateError(code: "internal_error", message: error.localizedDescription)
+        }
+    }
+
+    private func dispatch(
+        op: String,
+        params: [String: JSONValue],
+        caller: CallerIdentity,
+        isPaused: Bool,
+        writer: StreamEventWriter
+    ) async throws -> RouteResult {
+        switch op {
+        case "status":
+            let permissions = snapshotPermissions()
+            let bridgeState = httpBridgeStateLock.withLock { $0 }
+            return RouteResult(result: .object([
+                "version": .string(Self.version),
+                "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
+                "host_name": .string(tailscaleHelper.localHostName()),
+                "paused": .bool(isPaused),
+                "login_item": .string(loginItemManager.status().rawValue),
+                "http_bridge": .object([
+                    "enabled": .bool(bridgeState.enabled),
+                    "port": .int(Int64(bridgeState.port)),
+                    "tailscale_url": bridgeState.tailscaleURL.map(JSONValue.string) ?? .null
+                ]),
+                "active_streams": .object([
+                    "camera": .int(Int64(cameraProvider.activeStreamCount)),
+                    "screen": .int(Int64(screenProvider.activeStreamCount))
+                ]),
+                "caller": encodeToJSONValue(caller),
+                "permissions": encodeToJSONValue(permissions)
+            ]))
+
+        case "camera.list":
+            return RouteResult(result: cameraProvider.listDevices())
+
+        case "camera.snap":
+            let deviceID = params["device_id"]?.stringValue
+            let quality = clampQuality(params["quality"]?.doubleValue ?? 0.85)
+            let snap = try await cameraProvider.captureSnapshot(
+                deviceID: deviceID,
+                quality: quality
+            )
+            return RouteResult(
+                result: .object([
+                    "width": .int(Int64(snap.width)),
+                    "height": .int(Int64(snap.height)),
+                    "format": .string("jpeg"),
+                    "capture_ms": .double(snap.captureMs),
+                    "device_name": .string(snap.deviceName)
+                ]),
+                binaryPayload: snap.jpeg
+            )
+
+        case "camera.stream.start":
+            let deviceID = params["device_id"]?.stringValue
+            let width = params["width"]?.intValue
+            let height = params["height"]?.intValue
+            let fps = params["fps"]?.intValue
+            let started = try await cameraProvider.startStream(
+                deviceID: deviceID,
+                width: width,
+                height: height,
+                fps: fps,
+                writer: writer
+            )
+            let holder = RingLifetimeHolder(started.ring)
+            let originalStop = started.stream.stop
+            let notifyStreamChange = onStreamCountChange
+            let wrappedStream = StreamAttachment(streamID: started.stream.streamID) {
+                originalStop()
+                withExtendedLifetime(holder) {}
+                notifyStreamChange()
+            }
+            onStreamCountChange()
+            return RouteResult(
+                result: started.metadata,
+                fdToTransfer: holder.ring.fd,
+                closeFDAfterSend: false,
+                stream: wrappedStream
+            )
+
+        case "screen.displays":
+            let displays = try await screenProvider.listDisplays()
+            return RouteResult(result: displays)
+
+        case "screen.snap":
+            let displayID = params["display_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let windowID = params["window_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let format = (params["format"]?.stringValue ?? "png").lowercased()
+            guard format == "png" || format == "jpeg" else {
+                throw GateError(
+                    code: "invalid_params",
+                    message: "Unsupported screen.snap format '\(format)'; expected 'png' or 'jpeg'"
+                )
+            }
+            let quality = clampQuality(params["quality"]?.doubleValue ?? 0.85)
+            let snap = try await screenProvider.captureSnapshot(
+                displayID: displayID,
+                windowID: windowID,
+                format: format,
+                quality: quality
+            )
+            return RouteResult(
+                result: .object([
+                    "width": .int(Int64(snap.width)),
+                    "height": .int(Int64(snap.height)),
+                    "format": .string(snap.format),
+                    "capture_ms": .double(snap.captureMs)
+                ]),
+                binaryPayload: snap.data
+            )
+
+        case "screen.stream.start":
+            let displayID = params["display_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let width = params["width"]?.intValue
+            let height = params["height"]?.intValue
+            let fps = params["fps"]?.intValue
+            let started = try await screenProvider.startStream(
+                displayID: displayID,
+                width: width,
+                height: height,
+                fps: fps,
+                writer: writer
+            )
+            let holder = RingLifetimeHolder(started.ring)
+            let originalStop = started.stream.stop
+            let notifyStreamChange = onStreamCountChange
+            let wrappedStream = StreamAttachment(streamID: started.stream.streamID) {
+                originalStop()
+                withExtendedLifetime(holder) {}
+                notifyStreamChange()
+            }
+            onStreamCountChange()
+            return RouteResult(
+                result: started.metadata,
+                fdToTransfer: holder.ring.fd,
+                closeFDAfterSend: false,
+                stream: wrappedStream
+            )
+
+        case "stream.stop":
+            return RouteResult(result: .object(["stopped": .bool(true)]))
+
+        case "audio.devices":
+            return RouteResult(result: audioProvider.listDevices())
+
+        case "audio.record":
+            let source = params["source"]?.stringValue ?? "mic"
+            let seconds = params["seconds"]?.doubleValue ?? 3.0
+            let sampleRate = params["sample_rate"]?.intValue
+            let res = try await audioProvider.record(
+                source: source,
+                seconds: seconds,
+                sampleRate: sampleRate
+            )
+            return RouteResult(result: res.metadata, binaryPayload: res.wav)
+
+        case "ax.focused":
+            let maxDepth = params["max_depth"]?.intValue ?? 4
+            let maxNodes = params["max_nodes"]?.intValue ?? 80
+            let info = try accessibilityProvider.focusedInfo(
+                maxDepth: maxDepth,
+                maxNodes: maxNodes
+            )
+            return RouteResult(result: info)
+
+        case "ax.windows":
+            let maxApps = params["max_apps"]?.intValue ?? 20
+            let windows = try accessibilityProvider.listWindows(maxApps: maxApps)
+            return RouteResult(result: windows)
+
+        case "ax.action":
+            guard let action = params["action"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'action'")
+            }
+            let pid = params["pid"]?.intValue.flatMap { Int32(exactly: $0) }
+            let windowTitle = params["window_title"]?.stringValue
+            let role = params["role"]?.stringValue
+            let title = params["title"]?.stringValue
+            let res = try accessibilityProvider.performAction(
+                action: action,
+                pid: pid,
+                windowTitle: windowTitle,
+                role: role,
+                title: title
+            )
+            return RouteResult(result: res)
+
+        case "ax.click":
+            guard let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue else {
+                throw GateError(code: "invalid_params", message: "Missing required numeric params 'x' and 'y'")
+            }
+            let button = params["button"]?.stringValue ?? "left"
+            let clicks = params["clicks"]?.intValue ?? 1
+            let res = try accessibilityProvider.click(x: x, y: y, button: button, clicks: clicks)
+            return RouteResult(result: res)
+
+        case "ax.type":
+            guard let text = params["text"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'text'")
+            }
+            let delayMs = params["delay_ms"]?.intValue ?? 4
+            let res = try accessibilityProvider.typeText(text: text, delayMs: delayMs)
+            return RouteResult(result: res)
+
+        case "ax.hotkey":
+            guard let key = params["key"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'key'")
+            }
+            let modifiers = params["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let res = try accessibilityProvider.hotkey(key: key, modifiers: modifiers)
+            return RouteResult(result: res)
+
+        case "automation.run":
+            guard let script = params["script"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'script'")
+            }
+            let targetApp = params["target_app"]?.stringValue
+            let timeoutS = params["timeout_s"]?.doubleValue ?? 10.0
+            let res = try await automationProvider.runAppleScript(
+                script: script,
+                targetApp: targetApp,
+                timeoutSeconds: timeoutS
+            )
+            return RouteResult(result: res)
+
+        case "files.open":
+            guard let path = params["path"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'path'")
+            }
+            guard ScopePolicy.allowsPath(allowedPaths: caller.allowedPaths, targetPath: path) else {
+                throw GateError(code: "scope_denied", message: "Path is outside this token's allowed_paths")
+            }
+            let mode = params["mode"]?.stringValue ?? "r"
+            let opened = try filesProvider.openFile(
+                path: path,
+                mode: mode,
+                allowWrite: authenticator.config.allowFileWrite
+            )
+            return RouteResult(
+                result: opened.metadata,
+                fdToTransfer: opened.fd,
+                closeFDAfterSend: true
+            )
+
+        case "files.read":
+            guard let path = params["path"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'path'")
+            }
+            guard ScopePolicy.allowsPath(allowedPaths: caller.allowedPaths, targetPath: path) else {
+                throw GateError(code: "scope_denied", message: "Path is outside this token's allowed_paths")
+            }
+            let offset: Int64
+            switch params["offset"] {
+            case .int(let i):
+                offset = i
+            case .double(let d):
+                offset = Int64(d)
+            default:
+                offset = 0
+            }
+            let maxBytes = params["max_bytes"]?.intValue ?? (4 * 1024 * 1024)
+            let res = try filesProvider.readFile(path: path, offset: offset, maxBytes: maxBytes)
+            return RouteResult(result: res.metadata, binaryPayload: res.data)
+
+        case "files.list":
+            guard let path = params["path"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'path'")
+            }
+            guard ScopePolicy.allowsPath(allowedPaths: caller.allowedPaths, targetPath: path) else {
+                throw GateError(code: "scope_denied", message: "Path is outside this token's allowed_paths")
+            }
+            let limit = params["limit"]?.intValue ?? 200
+            let listing = try filesProvider.listDirectory(path: path, limit: limit)
+            return RouteResult(result: listing)
+
+        case "tokens.list":
+            return RouteResult(result: .object([
+                "tokens": encodeToJSONValue(authenticator.tokenStore.listTokens())
+            ]))
+
+        case "tokens.create":
+            guard let name = params["name"]?.stringValue else {
+                throw GateError(code: "invalid_params", message: "Missing required param 'name'")
+            }
+            guard let rawScopes = params["scopes"]?.arrayValue else {
+                throw GateError(code: "invalid_params", message: "Missing required array param 'scopes'")
+            }
+            let scopes = rawScopes.compactMap(\.stringValue)
+            guard scopes.count == rawScopes.count else {
+                throw GateError(code: "invalid_params", message: "All entries in 'scopes' must be strings")
+            }
+            let allowedPaths: [String]?
+            if let rawPaths = params["allowed_paths"] {
+                if case .null = rawPaths {
+                    allowedPaths = nil
+                } else if let arr = rawPaths.arrayValue {
+                    let strings = arr.compactMap(\.stringValue)
+                    guard strings.count == arr.count else {
+                        throw GateError(code: "invalid_params", message: "All entries in 'allowed_paths' must be strings")
+                    }
+                    allowedPaths = strings
+                } else {
+                    throw GateError(code: "invalid_params", message: "Param 'allowed_paths' must be an array of strings")
+                }
+            } else {
+                allowedPaths = nil
+            }
+            let created = try authenticator.tokenStore.createToken(
+                name: name,
+                scopes: scopes,
+                allowedPaths: allowedPaths
+            )
+            onTokensChange()
+            return RouteResult(result: .object([
+                "token": .string(created.plaintext),
+                "info": encodeToJSONValue(created.info)
+            ]))
+
+        case "tokens.revoke":
+            let name = params["name"]?.stringValue
+            let id = params["id"]?.stringValue
+            let count = try authenticator.tokenStore.revokeToken(name: name, id: id)
+            onTokensChange()
+            return RouteResult(result: .object([
+                "revoked_count": .int(Int64(count))
+            ]))
+
+        default:
+            throw GateError(code: "unknown_op", message: "Unknown operation '\(op)'")
+        }
+    }
+
+    private func clampQuality(_ value: Double) -> Double {
+        max(0.1, min(1.0, value))
+    }
+
+    private func encodeToJSONValue<T: Encodable>(_ value: T) -> JSONValue {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(value),
+              let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            return .null
+        }
+        return decoded
+    }
+}
+
+@MainActor
+public final class GateAppModel: ObservableObject {
+    public static let shared = GateAppModel()
+
+    private static let maxLogEntries = 50
+
+    @Published public private(set) var isRunning: Bool = false
+    @Published public private(set) var isPaused: Bool = false
+    @Published public private(set) var permissions: PermissionSnapshot = PermissionSnapshot()
+    @Published public private(set) var loginItemState: LoginItemState = .unavailable
+    @Published public private(set) var tokens: [ScopedTokenInfo] = []
+    @Published public private(set) var lastCreatedTokenBanner: String?
+    @Published public private(set) var activeCameraStreams: Int = 0
+    @Published public private(set) var activeScreenStreams: Int = 0
+    @Published public private(set) var httpBridgeRunning: Bool = false
+    @Published public private(set) var httpPort: UInt16 = 7337
+    @Published public private(set) var tailscaleURL: String? = nil
+    @Published public private(set) var logs: [RequestLogEntry] = []
+    public let socketPath: String
+    public let tokenPath: String
+    @Published public private(set) var lastError: String?
+
+    public var httpBridgeEnabled: Bool { httpBridgeRunning }
+    public var httpBridgePort: UInt16? { httpBridgeRunning ? httpPort : nil }
+
+    private let cameraProvider = CameraProvider()
+    private let audioProvider = AudioProvider()
+    private let screenProvider = ScreenProvider()
+    private let accessibilityProvider = AccessibilityProvider()
+    private let automationProvider = AutomationProvider()
+    private let filesProvider = FilesProvider()
+    private let loginItemManager = LoginItemManager()
+    private let tailscaleHelper = TailscaleHelper()
+    private let httpBridgeStateLock = OSAllocatedUnfairLock(
+        initialState: HTTPBridgeState(enabled: false, port: 7337, tailscaleURL: nil)
+    )
+    private let pauseLock = OSAllocatedUnfairLock(initialState: false)
+
+    private var authenticator: PeerAuthenticator?
+    private var server: SocketServer?
+    private var httpServer: HTTPBridgeServer?
+    private var refreshTimer: Timer?
+    private var tailscaleRefreshTask: Task<Void, Never>?
+    private var bannerClearTask: Task<Void, Never>?
+
+    public init(
+        socketPath: String = MacGatePaths.socketPath,
+        tokenPath: String = MacGatePaths.tokenPath
+    ) {
+        self.socketPath = socketPath
+        self.tokenPath = tokenPath
+        refreshPermissions()
+    }
+
+    public func start() {
+        refreshPermissions()
+        guard !isRunning else { return }
+
+        do {
+            let auth = try PeerAuthenticator()
+            self.authenticator = auth
+            let configuredHTTPPort = auth.config.httpPort
+            self.httpPort = configuredHTTPPort
+            self.httpBridgeStateLock.withLock { state in
+                state.enabled = false
+                state.port = configuredHTTPPort
+                state.tailscaleURL = nil
+            }
+
+            let router = GateRouterCore(
+                authenticator: auth,
+                cameraProvider: cameraProvider,
+                audioProvider: audioProvider,
+                screenProvider: screenProvider,
+                accessibilityProvider: accessibilityProvider,
+                automationProvider: automationProvider,
+                filesProvider: filesProvider,
+                loginItemManager: loginItemManager,
+                tailscaleHelper: tailscaleHelper,
+                httpBridgeEnabled: auth.config.enableHTTPBridge,
+                httpBridgePort: auth.config.enableHTTPBridge ? configuredHTTPPort : nil,
+                httpBridgeStateLock: httpBridgeStateLock,
+                pauseLock: pauseLock,
+                onLog: { [weak self] entry in
+                    Task { @MainActor [weak self] in
+                        self?.appendLog(entry)
+                    }
+                },
+                onStreamCountChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.updateStreamCounts()
+                    }
+                },
+                onTokensChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.refreshTokens()
+                    }
+                }
+            )
+
+            let sharedHandler: RequestHandler = { request, caller, writer in
+                do {
+                    let result = try await router.handle(request: request, caller: caller, writer: writer)
+                    return .success(result)
+                } catch let error as GateError {
+                    return .failure(error)
+                } catch {
+                    return .failure(GateError(code: "internal_error", message: error.localizedDescription))
+                }
+            }
+
+            let socketServer = SocketServer(
+                socketPath: socketPath,
+                authenticator: auth,
+                handler: sharedHandler
+            )
+            try socketServer.start()
+
+            self.server = socketServer
+            self.isRunning = true
+            self.lastError = nil
+
+            if auth.config.enableHTTPBridge {
+                let bridge = HTTPBridgeServer(
+                    port: configuredHTTPPort,
+                    tailscale: tailscaleHelper,
+                    handler: sharedHandler
+                )
+                do {
+                    try bridge.start()
+                    self.httpServer = bridge
+                    self.httpBridgeRunning = true
+                    self.httpPort = bridge.port
+                    self.httpBridgeStateLock.withLock { state in
+                        state.enabled = true
+                        state.port = bridge.port
+                    }
+                    refreshTailscaleURL()
+                } catch {
+                    self.httpServer = nil
+                    self.httpBridgeRunning = false
+                    self.tailscaleURL = nil
+                    self.httpBridgeStateLock.withLock { state in
+                        state.enabled = false
+                        state.port = configuredHTTPPort
+                        state.tailscaleURL = nil
+                    }
+                    self.lastError = "HTTP bridge warning (127.0.0.1:\(configuredHTTPPort)): \(error.localizedDescription)"
+                }
+            } else {
+                self.httpServer = nil
+                self.httpBridgeRunning = false
+                self.tailscaleURL = nil
+            }
+
+            refreshTokens()
+            updateStreamCounts()
+            startRefreshTimer()
+        } catch {
+            self.lastError = error.localizedDescription
+            self.isRunning = false
+        }
+    }
+
+    public func stop() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        tailscaleRefreshTask?.cancel()
+        tailscaleRefreshTask = nil
+        bannerClearTask?.cancel()
+        bannerClearTask = nil
+
+        httpServer?.stop()
+        httpServer = nil
+        httpBridgeRunning = false
+        tailscaleURL = nil
+        httpBridgeStateLock.withLock { state in
+            state.enabled = false
+            state.tailscaleURL = nil
+        }
+
+        server?.stop()
+        server = nil
+
+        cameraProvider.stopAllStreams()
+        screenProvider.stopAllStreams()
+
+        isRunning = false
+        updateStreamCounts()
+    }
+
+    public func togglePause() {
+        let next = pauseLock.withLock { state -> Bool in
+            state.toggle()
+            return state
+        }
+        isPaused = next
+    }
+
+    public func refreshPermissions() {
+        permissions = PermissionSnapshot(
+            camera: cameraProvider.permissionStatus(),
+            microphone: audioProvider.micPermissionStatus(),
+            screenRecording: screenProvider.permissionStatus(),
+            accessibility: accessibilityProvider.permissionStatus(),
+            fullDiskAccess: filesProvider.fullDiskAccessStatus()
+        )
+        loginItemState = loginItemManager.status()
+        refreshTokens()
+        updateStreamCounts()
+        if httpBridgeRunning {
+            refreshTailscaleURL()
+        }
+    }
+
+    private func refreshTailscaleURL() {
+        guard tailscaleRefreshTask == nil else { return }
+        let helper = tailscaleHelper
+        let port = httpPort
+        tailscaleRefreshTask = Task { @MainActor [weak self] in
+            let detected = await Task.detached(priority: .utility) {
+                helper.detectServeURL(localPort: port)
+            }.value
+            guard let self else { return }
+            self.tailscaleRefreshTask = nil
+            guard !Task.isCancelled, self.httpBridgeRunning, self.httpPort == port else { return }
+            self.tailscaleURL = detected
+            self.httpBridgeStateLock.withLock { state in
+                state.tailscaleURL = detected
+            }
+        }
+    }
+
+    public func requestCamera() {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.cameraProvider.requestPermission()
+            self.refreshPermissions()
+        }
+    }
+
+    public func requestMicrophone() {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.audioProvider.requestMicPermission()
+            self.refreshPermissions()
+        }
+    }
+
+    public func requestScreen() {
+        _ = screenProvider.requestPermission()
+        refreshPermissions()
+    }
+
+    public func requestAccessibility() {
+        _ = accessibilityProvider.requestPermission(prompt: true)
+        refreshPermissions()
+    }
+
+    public func toggleLoginItem() {
+        let currentlyEnabled = loginItemState == .enabled
+        do {
+            loginItemState = try loginItemManager.setEnabled(!currentlyEnabled)
+            lastError = nil
+        } catch {
+            loginItemState = loginItemManager.status()
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshTokens() {
+        guard let authenticator else {
+            tokens = []
+            return
+        }
+        tokens = authenticator.tokenStore.listTokens()
+    }
+
+    @discardableResult
+    public func createScopedToken(
+        name: String,
+        scopes: [String],
+        allowedPaths: [String]? = nil
+    ) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastError = "Token name is required"
+            return nil
+        }
+        guard let authenticator else {
+            lastError = "Start server before minting scoped tokens"
+            return nil
+        }
+        do {
+            let created = try authenticator.tokenStore.createToken(
+                name: trimmed,
+                scopes: scopes,
+                allowedPaths: allowedPaths
+            )
+            copyToPasteboard(created.plaintext)
+            lastError = nil
+            refreshTokens()
+            showCreatedTokenBanner("Copied token for \(created.info.name)")
+            return created.plaintext
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func revokeScopedToken(id: String) {
+        guard let authenticator else { return }
+        do {
+            _ = try authenticator.tokenStore.revokeToken(name: nil, id: id)
+            lastError = nil
+            refreshTokens()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func openSystemSettings(_ pane: SettingsPane) {
+        guard let url = URL(string: pane.urlString) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func copySocketPath() {
+        copyToPasteboard(socketPath)
+    }
+
+    public func copyTailscaleURL() {
+        guard let tailscaleURL, !tailscaleURL.isEmpty else { return }
+        copyToPasteboard(tailscaleURL)
+    }
+
+    public func copyToken() {
+        if let token = authenticator?.token {
+            copyToPasteboard(token)
+            return
+        }
+        if let contents = try? String(contentsOfFile: tokenPath, encoding: .utf8) {
+            copyToPasteboard(contents.trimmingCharacters(in: .whitespacesAndNewlines))
+            return
+        }
+        lastError = "Token file not available at \(tokenPath)"
+    }
+
+    private func updateStreamCounts() {
+        activeCameraStreams = cameraProvider.activeStreamCount
+        activeScreenStreams = screenProvider.activeStreamCount
+    }
+
+    private func appendLog(_ entry: RequestLogEntry) {
+        logs.insert(entry, at: 0)
+        if logs.count > Self.maxLogEntries {
+            logs.removeLast(logs.count - Self.maxLogEntries)
+        }
+        updateStreamCounts()
+    }
+
+    private func startRefreshTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPermissions()
+            }
+        }
+    }
+
+    private func showCreatedTokenBanner(_ message: String) {
+        bannerClearTask?.cancel()
+        lastCreatedTokenBanner = message
+        bannerClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.lastCreatedTokenBanner = nil
+        }
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(value, forType: .string)
+    }
+}

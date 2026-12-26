@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>MacGate</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.fairlycertain.mac-gate</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>MacGate</string>
+    <key>CFBundleDisplayName</key>
+    <string>MacGate</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>MacGate brokers camera access for authorised local tools and scripts.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>MacGate brokers microphone access for authorised local tools and scripts.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>MacGate brokers screen capture access for authorised local tools and scripts.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>MacGate brokers file access in Desktop for authorised local tools and scripts.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>MacGate brokers file access in Documents for authorised local tools and scripts.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>MacGate brokers file access in Downloads for authorised local tools and scripts.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MacGate brokers app automation for authorised local tools and scripts.</string>
+</dict>
+</plist>
