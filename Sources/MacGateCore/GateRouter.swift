@@ -218,7 +218,22 @@ private final class GateRouterCore: Sendable {
             throw err
         }
 
-        if let preCheckError = await preApprovalPolicyError(op: request.op, params: params, caller: effectiveCaller) {
+        let requiresApproval: Bool
+        if requiredScope != "status",
+           let approvalScopes = effectiveCaller.requireApprovalScopes,
+           !approvalScopes.isEmpty,
+           ScopePolicy.allows(grantedScopes: approvalScopes, required: requiredScope) {
+            requiresApproval = true
+        } else {
+            requiresApproval = false
+        }
+
+        if let preCheckError = await preApprovalPolicyError(
+            op: request.op,
+            params: params,
+            caller: effectiveCaller,
+            requiresApproval: requiresApproval
+        ) {
             emitLogAndAudit(
                 ok: false,
                 detail: preCheckError.code,
@@ -230,10 +245,7 @@ private final class GateRouterCore: Sendable {
             throw preCheckError
         }
 
-        if requiredScope != "status",
-           let approvalScopes = effectiveCaller.requireApprovalScopes,
-           !approvalScopes.isEmpty,
-           ScopePolicy.allows(grantedScopes: approvalScopes, required: requiredScope) {
+        if requiresApproval {
             do {
                 try await approvalGate.requestApproval(
                     callerLabel: effectiveCaller.tokenName ?? effectiveCaller.processName,
@@ -310,47 +322,112 @@ private final class GateRouterCore: Sendable {
     private func preApprovalPolicyError(
         op: String,
         params: [String: JSONValue],
-        caller: CallerIdentity
+        caller: CallerIdentity,
+        requiresApproval: Bool
     ) async -> GateError? {
-        if let allowedApps = caller.allowedApps {
-            switch op {
-            case "automation.run":
+        switch op {
+        case "automation.run":
+            if caller.allowedApps != nil {
                 return GateError(
                     code: "scope_denied",
                     message: "automation.run is blocked on tokens with allowed_apps because AppleScript can invoke shell commands or other applications"
                 )
-            case "screen.stream.start":
+            }
+            if params["script"]?.stringValue == nil {
+                return GateError(code: "invalid_params", message: "Missing required param 'script'")
+            }
+
+        case "screen.stream.start":
+            if caller.allowedApps != nil {
                 return GateError(
                     code: "scope_denied",
                     message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
                 )
-            case "screen.snap":
-                guard let wid = params["window_id"]?.intValue.flatMap({ UInt32(exactly: $0) }) else {
-                    return GateError(
-                        code: "scope_denied",
-                        message: "Full-display screen.snap is blocked when token restricts allowed_apps; specify window_id"
-                    )
-                }
+            }
+            let displayID: UInt32?
+            do {
+                displayID = try parseOptionalUInt32(params: params, key: "display_id")
+            } catch let error as GateError {
+                return error
+            } catch {
+                return GateError(code: "invalid_params", message: error.localizedDescription)
+            }
+            if let did = displayID, requiresApproval {
                 do {
-                    guard let owner = try await screenProvider.windowOwner(windowID: wid) else {
-                        return GateError(code: "not_found", message: "Window \(wid) not found")
-                    }
-                    if !ScopePolicy.allowsApp(
-                        allowedApps: allowedApps,
-                        appName: owner.appName,
-                        bundleID: owner.bundleID
-                    ) {
-                        return GateError(
-                            code: "scope_denied",
-                            message: "Window owner is outside this token's allowed_apps"
-                        )
+                    guard try await screenProvider.displayExists(displayID: did) else {
+                        return GateError(code: "not_found", message: "Display \(did) not found")
                     }
                 } catch let error as GateError {
                     return error
                 } catch {
                     return GateError(code: "capture_failed", message: error.localizedDescription)
                 }
-            case "ax.focused", "ax.type", "ax.hotkey":
+            }
+
+        case "screen.snap":
+            let displayID: UInt32?
+            let windowID: UInt32?
+            do {
+                displayID = try parseOptionalUInt32(params: params, key: "display_id")
+                windowID = try parseOptionalUInt32(params: params, key: "window_id")
+            } catch let error as GateError {
+                return error
+            } catch {
+                return GateError(code: "invalid_params", message: error.localizedDescription)
+            }
+            if let rawFormat = params["format"], rawFormat != .null, rawFormat.stringValue == nil {
+                return GateError(code: "invalid_params", message: "Param 'format' must be a string")
+            }
+            let format = (params["format"]?.stringValue ?? "png").lowercased()
+            guard format == "png" || format == "jpeg" else {
+                return GateError(
+                    code: "invalid_params",
+                    message: "Unsupported screen.snap format '\(format)'; expected 'png' or 'jpeg'"
+                )
+            }
+            if caller.allowedApps != nil, windowID == nil {
+                return GateError(
+                    code: "scope_denied",
+                    message: "Full-display screen.snap is blocked when token restricts allowed_apps; specify window_id"
+                )
+            }
+            if let wid = windowID {
+                if caller.allowedApps != nil || requiresApproval {
+                    do {
+                        guard let owner = try await screenProvider.windowOwner(windowID: wid) else {
+                            return GateError(code: "not_found", message: "Window \(wid) not found")
+                        }
+                        if let allowedApps = caller.allowedApps,
+                           !ScopePolicy.allowsApp(
+                               allowedApps: allowedApps,
+                               appName: owner.appName,
+                               bundleID: owner.bundleID
+                           ) {
+                            return GateError(
+                                code: "scope_denied",
+                                message: "Window owner is outside this token's allowed_apps"
+                            )
+                        }
+                    } catch let error as GateError {
+                        return error
+                    } catch {
+                        return GateError(code: "capture_failed", message: error.localizedDescription)
+                    }
+                }
+            } else if let did = displayID, requiresApproval {
+                do {
+                    guard try await screenProvider.displayExists(displayID: did) else {
+                        return GateError(code: "not_found", message: "Display \(did) not found")
+                    }
+                } catch let error as GateError {
+                    return error
+                } catch {
+                    return GateError(code: "capture_failed", message: error.localizedDescription)
+                }
+            }
+
+        case "ax.focused":
+            if let allowedApps = caller.allowedApps {
                 let front = accessibilityProvider.frontmostAppInfo()
                 if front == nil || !ScopePolicy.allowsApp(
                     allowedApps: allowedApps,
@@ -362,22 +439,83 @@ private final class GateRouterCore: Sendable {
                         message: "Frontmost app is outside this token's allowed_apps"
                     )
                 }
-            case "ax.click":
-                if let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue {
-                    let atPoint = accessibilityProvider.appInfo(atPoint: x, y: y)
-                    if atPoint == nil || !ScopePolicy.allowsApp(
-                        allowedApps: allowedApps,
-                        appName: atPoint?.appName,
-                        bundleID: atPoint?.bundleID
-                    ) {
-                        return GateError(
-                            code: "scope_denied",
-                            message: "Target at (\(x), \(y)) is outside this token's allowed_apps"
-                        )
-                    }
+            }
+
+        case "ax.type":
+            if params["text"]?.stringValue == nil {
+                return GateError(code: "invalid_params", message: "Missing required param 'text'")
+            }
+            if let allowedApps = caller.allowedApps {
+                let front = accessibilityProvider.frontmostAppInfo()
+                if front == nil || !ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: front?.appName,
+                    bundleID: front?.bundleID
+                ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
                 }
-            case "ax.action":
-                let explicitPID = params["pid"]?.intValue.flatMap { Int32(exactly: $0) }
+            }
+
+        case "ax.hotkey":
+            if params["key"]?.stringValue == nil {
+                return GateError(code: "invalid_params", message: "Missing required param 'key'")
+            }
+            if let allowedApps = caller.allowedApps {
+                let front = accessibilityProvider.frontmostAppInfo()
+                if front == nil || !ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: front?.appName,
+                    bundleID: front?.bundleID
+                ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
+                }
+            }
+
+        case "ax.click":
+            guard let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue,
+                  x.isFinite, y.isFinite else {
+                return GateError(code: "invalid_params", message: "Missing required numeric params 'x' and 'y'")
+            }
+            if let allowedApps = caller.allowedApps {
+                let atPoint = accessibilityProvider.appInfo(atPoint: x, y: y)
+                if atPoint == nil || !ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: atPoint?.appName,
+                    bundleID: atPoint?.bundleID
+                ) {
+                    return GateError(
+                        code: "scope_denied",
+                        message: "Target at (\(x), \(y)) is outside this token's allowed_apps"
+                    )
+                }
+            }
+
+        case "ax.action":
+            guard let action = params["action"]?.stringValue else {
+                return GateError(code: "invalid_params", message: "Missing required param 'action'")
+            }
+            let normalizedAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard normalizedAction == "raise" || normalizedAction == "press" else {
+                return GateError(
+                    code: "invalid_params",
+                    message: "Unsupported ax.action '\(action)'; expected 'raise' or 'press'"
+                )
+            }
+            let explicitPID: Int32?
+            do {
+                explicitPID = try parseOptionalPositiveInt32(params: params, key: "pid")
+            } catch let error as GateError {
+                return error
+            } catch {
+                return GateError(code: "invalid_params", message: error.localizedDescription)
+            }
+            if let allowedApps = caller.allowedApps {
                 let targetApp: AppTargetInfo?
                 if let explicitPID {
                     targetApp = accessibilityProvider.appInfo(forPID: explicitPID)
@@ -394,24 +532,22 @@ private final class GateRouterCore: Sendable {
                         message: "Target app is outside this token's allowed_apps"
                     )
                 }
-            default:
-                break
             }
-        }
 
-        if let allowedPaths = caller.allowedPaths {
-            switch op {
-            case "files.open", "files.read", "files.list":
-                if let path = params["path"]?.stringValue,
-                   !ScopePolicy.allowsPath(allowedPaths: allowedPaths, targetPath: path) {
-                    return GateError(
-                        code: "scope_denied",
-                        message: "Path is outside this token's allowed_paths"
-                    )
-                }
-            default:
-                break
+        case "files.open", "files.read", "files.list":
+            guard let path = params["path"]?.stringValue else {
+                return GateError(code: "invalid_params", message: "Missing required param 'path'")
             }
+            if let allowedPaths = caller.allowedPaths,
+               !ScopePolicy.allowsPath(allowedPaths: allowedPaths, targetPath: path) {
+                return GateError(
+                    code: "scope_denied",
+                    message: "Path is outside this token's allowed_paths"
+                )
+            }
+
+        default:
+            break
         }
 
         return nil
@@ -507,8 +643,8 @@ private final class GateRouterCore: Sendable {
             return RouteResult(result: displays)
 
         case "screen.snap":
-            let displayID = params["display_id"]?.intValue.flatMap { UInt32(exactly: $0) }
-            let windowID = params["window_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let displayID = try parseOptionalUInt32(params: params, key: "display_id")
+            let windowID = try parseOptionalUInt32(params: params, key: "window_id")
             let format = (params["format"]?.stringValue ?? "png").lowercased()
             guard format == "png" || format == "jpeg" else {
                 throw GateError(
@@ -561,7 +697,7 @@ private final class GateRouterCore: Sendable {
                     message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
                 )
             }
-            let displayID = params["display_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let displayID = try parseOptionalUInt32(params: params, key: "display_id")
             let width = params["width"]?.intValue
             let height = params["height"]?.intValue
             let fps = params["fps"]?.intValue
@@ -639,7 +775,7 @@ private final class GateRouterCore: Sendable {
             guard let action = params["action"]?.stringValue else {
                 throw GateError(code: "invalid_params", message: "Missing required param 'action'")
             }
-            let pid = params["pid"]?.intValue.flatMap { Int32(exactly: $0) }
+            let pid = try parseOptionalPositiveInt32(params: params, key: "pid")
             if let allowedApps = caller.allowedApps {
                 let targetApp: AppTargetInfo?
                 if let pid {
@@ -914,6 +1050,30 @@ private final class GateRouterCore: Sendable {
         }
         guard let exact = Int(exactly: value) else {
             throw GateError(code: "invalid_params", message: "Param '\(key)' is out of range")
+        }
+        return exact
+    }
+
+    private func parseOptionalUInt32(params: [String: JSONValue], key: String) throws -> UInt32? {
+        guard let raw = params[key] else { return nil }
+        if case .null = raw { return nil }
+        guard let value = raw.intValue, let exact = UInt32(exactly: value) else {
+            throw GateError(
+                code: "invalid_params",
+                message: "Param '\(key)' must be a non-negative 32-bit integer"
+            )
+        }
+        return exact
+    }
+
+    private func parseOptionalPositiveInt32(params: [String: JSONValue], key: String) throws -> Int32? {
+        guard let raw = params[key] else { return nil }
+        if case .null = raw { return nil }
+        guard let value = raw.intValue, let exact = Int32(exactly: value), exact > 0 else {
+            throw GateError(
+                code: "invalid_params",
+                message: "Param '\(key)' must be a positive 32-bit integer"
+            )
         }
         return exact
     }

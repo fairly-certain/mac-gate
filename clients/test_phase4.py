@@ -355,6 +355,62 @@ def main() -> int:
             )
             print("  Python MCP survived null/invalid/bool numeric args and answered ping ok")
 
+            # Regression #2b: strict explicit ID validation & pre-approval not_found checks.
+            _expect_rpc_error(
+                admin,
+                "screen.snap",
+                {"window_id": 12.5},
+                "invalid_params",
+                "fractional window_id must fail invalid_params",
+            )
+            _expect_rpc_error(
+                admin,
+                "screen.snap",
+                {"display_id": 12.5},
+                "invalid_params",
+                "fractional display_id must fail invalid_params",
+            )
+            _expect_rpc_error(
+                admin,
+                "ax.action",
+                {"action": "raise", "pid": 12.5},
+                "invalid_params",
+                "fractional pid must fail invalid_params",
+            )
+            _expect_rpc_error(
+                admin,
+                "ax.action",
+                {"action": "raise", "pid": 0},
+                "invalid_params",
+                "non-positive pid must fail invalid_params",
+            )
+            appr_tok, _ = mint_token(
+                admin,
+                "phase4-approval-precheck",
+                scopes=["screen:snap", "automation"],
+                require_approval=["screen:snap", "automation"],
+            )
+            with MacGateClient(socket_path=args.socket, token=appr_tok) as c:
+                t0 = time.monotonic()
+                c.request("status")
+                _expect_rpc_error(
+                    c,
+                    "screen.snap",
+                    {"window_id": 999999999},
+                    "not_found",
+                    "missing window_id with require_approval (no allowed_apps) must fail not_found before Touch ID",
+                )
+                _expect_rpc_error(
+                    c,
+                    "screen.snap",
+                    {"display_id": 999999999},
+                    "not_found",
+                    "missing display_id with require_approval (no allowed_apps) must fail not_found before Touch ID",
+                )
+                elapsed = time.monotonic() - t0
+                _assert(elapsed < 5.0, f"Pre-approval checks took too long ({elapsed:.2f}s), may have prompted")
+            print("  strict window_id/display_id/pid validation & pre-approval not_found ok")
+
             # --------------------------------------------------------------
             # Test 4: Durable redacted audit receipts
             # --------------------------------------------------------------

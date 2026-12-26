@@ -259,6 +259,21 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
         )
     }
 
+    public func displayExists(displayID: UInt32) async throws -> Bool {
+        guard permissionStatus() == .granted else {
+            throw GateError(code: "permission_denied", message: "Screen Recording permission is not granted")
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            throw GateError(code: "capture_failed", message: "Failed to query shareable content: \(error.localizedDescription)")
+        }
+
+        return content.displays.contains(where: { $0.displayID == displayID })
+    }
+
     public func captureSnapshot(
         displayID: UInt32?,
         windowID: UInt32?,
