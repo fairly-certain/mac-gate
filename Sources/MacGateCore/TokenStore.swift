@@ -12,7 +12,8 @@ public enum ScopePolicy {
         "audio", "audio:mic", "audio:system",
         "ax", "ax:read", "ax:write",
         "automation",
-        "files", "files:read", "files:write"
+        "files", "files:read", "files:write",
+        "pick"
     ]
 
     private static let fullParentPrefixes: Set<String> = ["camera", "screen", "audio", "ax"]
@@ -43,7 +44,9 @@ public enum ScopePolicy {
             return "files:read"
         case "files.open":
             return params["mode"]?.stringValue?.lowercased() == "rw" ? "files:write" : "files:read"
-        case "tokens.list", "tokens.create", "tokens.revoke":
+        case "pick.file":
+            return "pick"
+        case "tokens.list", "tokens.create", "tokens.revoke", "audit.tail":
             return "*"
         default:
             return "*"
@@ -60,6 +63,9 @@ public enum ScopePolicy {
         if grantedScopes.contains(required) {
             return true
         }
+        if required == "pick" {
+            return grantedScopes.contains("files:read") || grantedScopes.contains("files")
+        }
         if let colonIndex = required.firstIndex(of: ":") {
             let prefix = String(required[..<colonIndex])
             if fullParentPrefixes.contains(prefix) {
@@ -67,6 +73,30 @@ public enum ScopePolicy {
             }
             if required == "files:read" {
                 return grantedScopes.contains("files")
+            }
+        }
+        return false
+    }
+
+    public static func allowsApp(allowedApps: [String]?, appName: String?, bundleID: String?) -> Bool {
+        guard let allowedApps else {
+            return true
+        }
+        guard !allowedApps.isEmpty else {
+            return false
+        }
+        let normalizedBundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedAppName = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for rawAllowed in allowedApps {
+            let allowed = rawAllowed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !allowed.isEmpty else {
+                continue
+            }
+            if let bid = normalizedBundleID, !bid.isEmpty, bid == allowed {
+                return true
+            }
+            if let name = normalizedAppName, !name.isEmpty, name == allowed {
+                return true
             }
         }
         return false
@@ -138,10 +168,20 @@ public enum ScopePolicy {
     }
 }
 
+public enum TokenAuthOutcome: Sendable {
+    case valid(ScopedTokenRecord)
+    case notFound
+    case revoked
+    case expired
+    case exhausted
+}
+
 public final class TokenStore: @unchecked Sendable {
     private static let tokenPrefix = "mgt_"
     private static let tokenRandomBytes = 32
     private static let maxNameLength = 64
+    private static let maxTTLSeconds = 31_536_000
+    private static let maxUsesLimit = 1_000_000
 
     private let path: String
     private let lock = NSLock()
@@ -173,7 +213,11 @@ public final class TokenStore: @unchecked Sendable {
     public func createToken(
         name: String,
         scopes: [String],
-        allowedPaths: [String]?
+        allowedPaths: [String]? = nil,
+        allowedApps: [String]? = nil,
+        requireApprovalScopes: [String]? = nil,
+        ttlSeconds: Int? = nil,
+        maxUses: Int? = nil
     ) throws -> (plaintext: String, info: ScopedTokenInfo) {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -223,6 +267,84 @@ public final class TokenStore: @unchecked Sendable {
             normalizedPaths = nil
         }
 
+        let normalizedApps: [String]?
+        if let allowedApps {
+            guard !allowedApps.isEmpty else {
+                throw GateError(
+                    code: "invalid_params",
+                    message: "allowed_apps must not be empty when specified"
+                )
+            }
+            var validated: [String] = []
+            var seenApps: Set<String> = []
+            validated.reserveCapacity(allowedApps.count)
+            for rawApp in allowedApps {
+                let trimmed = rawApp.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw GateError(
+                        code: "invalid_params",
+                        message: "allowed_apps entries must not be empty"
+                    )
+                }
+                if seenApps.insert(trimmed.lowercased()).inserted {
+                    validated.append(trimmed)
+                }
+            }
+            normalizedApps = validated
+        } else {
+            normalizedApps = nil
+        }
+
+        let normalizedApprovalScopes: [String]?
+        if let requireApprovalScopes {
+            var validated: [String] = []
+            var seenApproval: Set<String> = []
+            validated.reserveCapacity(requireApprovalScopes.count)
+            for rawScope in requireApprovalScopes {
+                let scope = rawScope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !scope.isEmpty else {
+                    throw GateError(
+                        code: "invalid_params",
+                        message: "require_approval scope must not be empty"
+                    )
+                }
+                guard ScopePolicy.validScopes.contains(scope) else {
+                    throw GateError(
+                        code: "invalid_params",
+                        message: "Unknown require_approval scope '\(scope)'"
+                    )
+                }
+                if seenApproval.insert(scope).inserted {
+                    validated.append(scope)
+                }
+            }
+            normalizedApprovalScopes = validated
+        } else {
+            normalizedApprovalScopes = nil
+        }
+
+        let expiresAt: Date?
+        if let ttlSeconds {
+            guard (1...Self.maxTTLSeconds).contains(ttlSeconds) else {
+                throw GateError(
+                    code: "invalid_params",
+                    message: "ttl_seconds must be between 1 and \(Self.maxTTLSeconds)"
+                )
+            }
+            expiresAt = Date().addingTimeInterval(TimeInterval(ttlSeconds))
+        } else {
+            expiresAt = nil
+        }
+
+        if let maxUses {
+            guard (1...Self.maxUsesLimit).contains(maxUses) else {
+                throw GateError(
+                    code: "invalid_params",
+                    message: "max_uses must be between 1 and \(Self.maxUsesLimit)"
+                )
+            }
+        }
+
         let plaintext = try Self.generateScopedToken()
         let tokenHash = Self.sha256Hex(plaintext)
         let record = ScopedTokenRecord(
@@ -230,6 +352,11 @@ public final class TokenStore: @unchecked Sendable {
             tokenHash: tokenHash,
             scopes: normalizedScopes,
             allowedPaths: normalizedPaths,
+            allowedApps: normalizedApps,
+            requireApprovalScopes: normalizedApprovalScopes,
+            expiresAt: expiresAt,
+            maxUses: maxUses,
+            usesCount: 0,
             createdAt: Date(),
             revoked: false
         )
@@ -290,21 +417,49 @@ public final class TokenStore: @unchecked Sendable {
     }
 
     public func authenticate(plaintext: String) -> ScopedTokenRecord? {
+        if case .valid(let record) = authenticate(plaintext: plaintext, consumeUse: false) {
+            return record
+        }
+        return nil
+    }
+
+    public func authenticate(plaintext: String, consumeUse: Bool = false) -> TokenAuthOutcome {
         guard plaintext.hasPrefix(Self.tokenPrefix) else {
-            return nil
+            return .notFound
         }
         let candidateHash = Self.sha256Hex(plaintext)
+        let now = Date()
 
         lock.lock()
         defer { lock.unlock() }
 
-        var matched: ScopedTokenRecord?
-        for record in records {
-            if PeerAuthenticator.constantTimeEquals(candidateHash, record.tokenHash), !record.revoked {
-                matched = record
+        var matchedIndex: Int?
+        for idx in records.indices {
+            if PeerAuthenticator.constantTimeEquals(candidateHash, records[idx].tokenHash) {
+                matchedIndex = idx
             }
         }
-        return matched
+
+        guard let idx = matchedIndex else {
+            return .notFound
+        }
+        if records[idx].revoked {
+            return .revoked
+        }
+        if let expiresAt = records[idx].expiresAt, now >= expiresAt {
+            return .expired
+        }
+        if let maxUses = records[idx].maxUses, records[idx].usesCount >= maxUses {
+            return .exhausted
+        }
+
+        if consumeUse, records[idx].maxUses != nil {
+            records[idx].usesCount += 1
+            // Keep the in-memory increment even if persistence fails so max_uses cannot be bypassed.
+            try? persistLocked()
+        }
+
+        return .valid(records[idx])
     }
 
     private func persistLocked() throws {

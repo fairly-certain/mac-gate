@@ -51,6 +51,9 @@ private final class GateRouterCore: Sendable {
     let accessibilityProvider: AccessibilityProvider
     let automationProvider: AutomationProvider
     let filesProvider: FilesProvider
+    let auditLogger: AuditLogger
+    let approvalGate: ApprovalGate
+    let pickerProvider: PickerProvider
     let loginItemManager: LoginItemManager
     let tailscaleHelper: TailscaleHelper
     let httpBridgeEnabled: Bool
@@ -69,6 +72,9 @@ private final class GateRouterCore: Sendable {
         accessibilityProvider: AccessibilityProvider,
         automationProvider: AutomationProvider,
         filesProvider: FilesProvider,
+        auditLogger: AuditLogger,
+        approvalGate: ApprovalGate,
+        pickerProvider: PickerProvider,
         loginItemManager: LoginItemManager,
         tailscaleHelper: TailscaleHelper,
         httpBridgeEnabled: Bool,
@@ -86,6 +92,9 @@ private final class GateRouterCore: Sendable {
         self.accessibilityProvider = accessibilityProvider
         self.automationProvider = automationProvider
         self.filesProvider = filesProvider
+        self.auditLogger = auditLogger
+        self.approvalGate = approvalGate
+        self.pickerProvider = pickerProvider
         self.loginItemManager = loginItemManager
         self.tailscaleHelper = tailscaleHelper
         self.httpBridgeEnabled = httpBridgeEnabled
@@ -114,13 +123,24 @@ private final class GateRouterCore: Sendable {
     ) async throws -> RouteResult {
         let startNs = MonotonicClock.uptimeNanoseconds()
         let isPaused = pauseLock.withLock { $0 }
+        let params = request.params ?? [:]
+        let requiredScope = ScopePolicy.requiredScope(for: request.op, params: params)
+        let targetSummary = Self.redactedTarget(op: request.op, params: params)
 
         func elapsedMs() -> Double {
             let now = MonotonicClock.uptimeNanoseconds()
             return Double(now >= startNs ? now - startNs : 0) / 1_000_000.0
         }
 
-        func emitLog(ok: Bool, detail: String, authMethod: AuthMethod, tokenName: String?) {
+        func emitLogAndAudit(
+            ok: Bool,
+            detail: String,
+            errorCode: String?,
+            authMethod: AuthMethod,
+            tokenName: String?,
+            signingID: String?
+        ) {
+            let durationMs = elapsedMs()
             let entry = RequestLogEntry(
                 op: request.op,
                 callerName: caller.processName,
@@ -129,35 +149,108 @@ private final class GateRouterCore: Sendable {
                 tokenName: tokenName,
                 ok: ok,
                 detail: detail,
-                durationMs: elapsedMs()
+                durationMs: durationMs
             )
             onLog(entry)
+            auditLogger.append(AuditReceipt(
+                op: request.op,
+                callerProcess: caller.processName,
+                callerPID: caller.pid,
+                authMethod: authMethod,
+                tokenName: tokenName,
+                signingID: signingID,
+                scope: requiredScope,
+                target: targetSummary,
+                ok: ok,
+                errorCode: errorCode,
+                durationMs: durationMs
+            ))
         }
 
         if isPaused {
             let err = GateError(code: "paused", message: "MacGate is paused")
-            emitLog(ok: false, detail: err.code, authMethod: caller.authMethod, tokenName: caller.tokenName)
-            throw err
-        }
-
-        let effectiveCaller = authenticator.authorize(caller: caller, providedToken: request.token)
-        if effectiveCaller.authMethod == .denied {
-            let err = GateError(code: "unauthorized", message: "Caller is not authorized")
-            emitLog(ok: false, detail: err.code, authMethod: .denied, tokenName: nil)
-            throw err
-        }
-
-        let params = request.params ?? [:]
-        let requiredScope = ScopePolicy.requiredScope(for: request.op, params: params)
-        if !ScopePolicy.allows(grantedScopes: effectiveCaller.grantedScopes, required: requiredScope) {
-            let err = GateError(code: "scope_denied", message: "Token lacks required scope '\(requiredScope)'")
-            emitLog(
+            emitLogAndAudit(
                 ok: false,
                 detail: err.code,
-                authMethod: effectiveCaller.authMethod,
-                tokenName: effectiveCaller.tokenName
+                errorCode: err.code,
+                authMethod: caller.authMethod,
+                tokenName: caller.tokenName,
+                signingID: caller.signingID
             )
             throw err
+        }
+
+        let shouldConsume = (request.op != "status" && request.op != "stream.stop")
+        let authOutcome = authenticator.authorizeWithReason(
+            caller: caller,
+            providedToken: request.token,
+            consumeUse: shouldConsume
+        )
+        let effectiveCaller = authOutcome.caller
+        if effectiveCaller.authMethod == .denied {
+            let err = GateError(
+                code: "unauthorized",
+                message: authOutcome.denialReason ?? "Caller is not authorized"
+            )
+            emitLogAndAudit(
+                ok: false,
+                detail: err.code,
+                errorCode: err.code,
+                authMethod: .denied,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw err
+        }
+
+        if shouldConsume && effectiveCaller.tokenName != nil {
+            onTokensChange()
+        }
+
+        if !ScopePolicy.allows(grantedScopes: effectiveCaller.grantedScopes, required: requiredScope) {
+            let err = GateError(code: "scope_denied", message: "Token lacks required scope '\(requiredScope)'")
+            emitLogAndAudit(
+                ok: false,
+                detail: err.code,
+                errorCode: err.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw err
+        }
+
+        if let approvalScopes = effectiveCaller.requireApprovalScopes,
+           !approvalScopes.isEmpty,
+           ScopePolicy.allows(grantedScopes: approvalScopes, required: requiredScope) {
+            do {
+                try await approvalGate.requestApproval(
+                    callerLabel: effectiveCaller.tokenName ?? effectiveCaller.processName,
+                    op: request.op,
+                    targetSummary: targetSummary
+                )
+            } catch let error as GateError {
+                emitLogAndAudit(
+                    ok: false,
+                    detail: error.code,
+                    errorCode: error.code,
+                    authMethod: effectiveCaller.authMethod,
+                    tokenName: effectiveCaller.tokenName,
+                    signingID: effectiveCaller.signingID
+                )
+                throw error
+            } catch {
+                let err = GateError(code: "approval_denied", message: error.localizedDescription)
+                emitLogAndAudit(
+                    ok: false,
+                    detail: err.code,
+                    errorCode: err.code,
+                    authMethod: effectiveCaller.authMethod,
+                    tokenName: effectiveCaller.tokenName,
+                    signingID: effectiveCaller.signingID
+                )
+                throw err
+            }
         }
 
         do {
@@ -171,27 +264,33 @@ private final class GateRouterCore: Sendable {
             let detail = routeResult.fdToTransfer != nil
                 ? "fd"
                 : (routeResult.binaryPayload.map { "\($0.count) B" } ?? "ok")
-            emitLog(
+            emitLogAndAudit(
                 ok: true,
                 detail: detail,
+                errorCode: nil,
                 authMethod: effectiveCaller.authMethod,
-                tokenName: effectiveCaller.tokenName
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
             )
             return routeResult
         } catch let error as GateError {
-            emitLog(
+            emitLogAndAudit(
                 ok: false,
                 detail: error.code,
+                errorCode: error.code,
                 authMethod: effectiveCaller.authMethod,
-                tokenName: effectiveCaller.tokenName
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
             )
             throw error
         } catch {
-            emitLog(
+            emitLogAndAudit(
                 ok: false,
                 detail: "internal_error",
+                errorCode: "internal_error",
                 authMethod: effectiveCaller.authMethod,
-                tokenName: effectiveCaller.tokenName
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
             )
             throw GateError(code: "internal_error", message: error.localizedDescription)
         }
@@ -277,7 +376,7 @@ private final class GateRouterCore: Sendable {
             )
 
         case "screen.displays":
-            let displays = try await screenProvider.listDisplays()
+            let displays = try await screenProvider.listDisplays(allowedApps: caller.allowedApps)
             return RouteResult(result: displays)
 
         case "screen.snap":
@@ -289,6 +388,27 @@ private final class GateRouterCore: Sendable {
                     code: "invalid_params",
                     message: "Unsupported screen.snap format '\(format)'; expected 'png' or 'jpeg'"
                 )
+            }
+            if let allowedApps = caller.allowedApps {
+                guard let wid = windowID else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Full-display screen.snap is blocked when token restricts allowed_apps; specify window_id"
+                    )
+                }
+                guard let owner = try await screenProvider.windowOwner(windowID: wid) else {
+                    throw GateError(code: "not_found", message: "Window \(wid) not found")
+                }
+                guard ScopePolicy.allowsApp(
+                    allowedApps: allowedApps,
+                    appName: owner.appName,
+                    bundleID: owner.bundleID
+                ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Window owner is outside this token's allowed_apps"
+                    )
+                }
             }
             let quality = clampQuality(params["quality"]?.doubleValue ?? 0.85)
             let snap = try await screenProvider.captureSnapshot(
@@ -308,6 +428,12 @@ private final class GateRouterCore: Sendable {
             )
 
         case "screen.stream.start":
+            if caller.allowedApps != nil {
+                throw GateError(
+                    code: "scope_denied",
+                    message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
+                )
+            }
             let displayID = params["display_id"]?.intValue.flatMap { UInt32(exactly: $0) }
             let width = params["width"]?.intValue
             let height = params["height"]?.intValue
@@ -353,6 +479,19 @@ private final class GateRouterCore: Sendable {
             return RouteResult(result: res.metadata, binaryPayload: res.wav)
 
         case "ax.focused":
+            if let allowedApps = caller.allowedApps {
+                guard let front = accessibilityProvider.frontmostAppInfo(),
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: front.appName,
+                          bundleID: front.bundleID
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
+                }
+            }
             let maxDepth = params["max_depth"]?.intValue ?? 4
             let maxNodes = params["max_nodes"]?.intValue ?? 80
             let info = try accessibilityProvider.focusedInfo(
@@ -363,7 +502,10 @@ private final class GateRouterCore: Sendable {
 
         case "ax.windows":
             let maxApps = params["max_apps"]?.intValue ?? 20
-            let windows = try accessibilityProvider.listWindows(maxApps: maxApps)
+            let windows = try accessibilityProvider.listWindows(
+                maxApps: maxApps,
+                allowedApps: caller.allowedApps
+            )
             return RouteResult(result: windows)
 
         case "ax.action":
@@ -371,6 +513,25 @@ private final class GateRouterCore: Sendable {
                 throw GateError(code: "invalid_params", message: "Missing required param 'action'")
             }
             let pid = params["pid"]?.intValue.flatMap { Int32(exactly: $0) }
+            if let allowedApps = caller.allowedApps {
+                let targetApp: AppTargetInfo?
+                if let pid {
+                    targetApp = accessibilityProvider.appInfo(forPID: pid)
+                } else {
+                    targetApp = accessibilityProvider.frontmostAppInfo()
+                }
+                guard let targetApp,
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: targetApp.appName,
+                          bundleID: targetApp.bundleID
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Target app is outside this token's allowed_apps"
+                    )
+                }
+            }
             let windowTitle = params["window_title"]?.stringValue
             let role = params["role"]?.stringValue
             let title = params["title"]?.stringValue
@@ -387,6 +548,19 @@ private final class GateRouterCore: Sendable {
             guard let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue else {
                 throw GateError(code: "invalid_params", message: "Missing required numeric params 'x' and 'y'")
             }
+            if let allowedApps = caller.allowedApps {
+                guard let atPoint = accessibilityProvider.appInfo(atPoint: x, y: y),
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: atPoint.appName,
+                          bundleID: atPoint.bundleID
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Target at (\(x), \(y)) is outside this token's allowed_apps"
+                    )
+                }
+            }
             let button = params["button"]?.stringValue ?? "left"
             let clicks = params["clicks"]?.intValue ?? 1
             let res = try accessibilityProvider.click(x: x, y: y, button: button, clicks: clicks)
@@ -396,6 +570,19 @@ private final class GateRouterCore: Sendable {
             guard let text = params["text"]?.stringValue else {
                 throw GateError(code: "invalid_params", message: "Missing required param 'text'")
             }
+            if let allowedApps = caller.allowedApps {
+                guard let front = accessibilityProvider.frontmostAppInfo(),
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: front.appName,
+                          bundleID: front.bundleID
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
+                }
+            }
             let delayMs = params["delay_ms"]?.intValue ?? 4
             let res = try accessibilityProvider.typeText(text: text, delayMs: delayMs)
             return RouteResult(result: res)
@@ -403,6 +590,19 @@ private final class GateRouterCore: Sendable {
         case "ax.hotkey":
             guard let key = params["key"]?.stringValue else {
                 throw GateError(code: "invalid_params", message: "Missing required param 'key'")
+            }
+            if let allowedApps = caller.allowedApps {
+                guard let front = accessibilityProvider.frontmostAppInfo(),
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: front.appName,
+                          bundleID: front.bundleID
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "Frontmost app is outside this token's allowed_apps"
+                    )
+                }
             }
             let modifiers = params["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             let res = try accessibilityProvider.hotkey(key: key, modifiers: modifiers)
@@ -413,6 +613,20 @@ private final class GateRouterCore: Sendable {
                 throw GateError(code: "invalid_params", message: "Missing required param 'script'")
             }
             let targetApp = params["target_app"]?.stringValue
+            if let allowedApps = caller.allowedApps {
+                guard let tApp = targetApp,
+                      !tApp.isEmpty,
+                      ScopePolicy.allowsApp(
+                          allowedApps: allowedApps,
+                          appName: tApp,
+                          bundleID: tApp
+                      ) else {
+                    throw GateError(
+                        code: "scope_denied",
+                        message: "automation.run requires target_app matching this token's allowed_apps"
+                    )
+                }
+            }
             let timeoutS = params["timeout_s"]?.doubleValue ?? 10.0
             let res = try await automationProvider.runAppleScript(
                 script: script,
@@ -471,6 +685,30 @@ private final class GateRouterCore: Sendable {
             let listing = try filesProvider.listDirectory(path: path, limit: limit)
             return RouteResult(result: listing)
 
+        case "pick.file":
+            let prompt = params["prompt"]?.stringValue
+            let allowMultiple = params["allow_multiple"]?.boolValue ?? false
+            let canChooseDirectories = params["can_choose_directories"]?.boolValue ?? false
+            let openFD = params["open_fd"]?.boolValue ?? false
+            let res = try await pickerProvider.pickFile(
+                prompt: prompt,
+                allowMultiple: allowMultiple,
+                canChooseDirectories: canChooseDirectories,
+                openFD: openFD
+            )
+            return RouteResult(
+                result: res.metadata,
+                fdToTransfer: res.fd,
+                closeFDAfterSend: true
+            )
+
+        case "audit.tail":
+            let limit = params["limit"]?.intValue ?? 50
+            return RouteResult(result: .object([
+                "path": .string(auditLogger.path),
+                "entries": encodeToJSONValue(auditLogger.tail(limit: limit))
+            ]))
+
         case "tokens.list":
             return RouteResult(result: .object([
                 "tokens": encodeToJSONValue(authenticator.tokenStore.listTokens())
@@ -487,26 +725,19 @@ private final class GateRouterCore: Sendable {
             guard scopes.count == rawScopes.count else {
                 throw GateError(code: "invalid_params", message: "All entries in 'scopes' must be strings")
             }
-            let allowedPaths: [String]?
-            if let rawPaths = params["allowed_paths"] {
-                if case .null = rawPaths {
-                    allowedPaths = nil
-                } else if let arr = rawPaths.arrayValue {
-                    let strings = arr.compactMap(\.stringValue)
-                    guard strings.count == arr.count else {
-                        throw GateError(code: "invalid_params", message: "All entries in 'allowed_paths' must be strings")
-                    }
-                    allowedPaths = strings
-                } else {
-                    throw GateError(code: "invalid_params", message: "Param 'allowed_paths' must be an array of strings")
-                }
-            } else {
-                allowedPaths = nil
-            }
+            let allowedPaths = try parseOptionalStringArray(params: params, key: "allowed_paths")
+            let allowedApps = try parseOptionalStringArray(params: params, key: "allowed_apps")
+            let requireApproval = try parseOptionalStringArray(params: params, key: "require_approval")
+            let ttlSeconds = try parseOptionalInt(params: params, key: "ttl_seconds")
+            let maxUses = try parseOptionalInt(params: params, key: "max_uses")
             let created = try authenticator.tokenStore.createToken(
                 name: name,
                 scopes: scopes,
-                allowedPaths: allowedPaths
+                allowedPaths: allowedPaths,
+                allowedApps: allowedApps,
+                requireApprovalScopes: requireApproval,
+                ttlSeconds: ttlSeconds,
+                maxUses: maxUses
             )
             onTokensChange()
             return RouteResult(result: .object([
@@ -530,6 +761,63 @@ private final class GateRouterCore: Sendable {
 
     private func clampQuality(_ value: Double) -> Double {
         max(0.1, min(1.0, value))
+    }
+
+    private func parseOptionalStringArray(params: [String: JSONValue], key: String) throws -> [String]? {
+        guard let raw = params[key] else { return nil }
+        if case .null = raw { return nil }
+        guard let arr = raw.arrayValue else {
+            throw GateError(code: "invalid_params", message: "Param '\(key)' must be an array of strings")
+        }
+        var strings: [String] = []
+        strings.reserveCapacity(arr.count)
+        for item in arr {
+            guard let value = item.stringValue else {
+                throw GateError(code: "invalid_params", message: "All entries in '\(key)' must be strings")
+            }
+            strings.append(value)
+        }
+        return strings
+    }
+
+    private func parseOptionalInt(params: [String: JSONValue], key: String) throws -> Int? {
+        guard let raw = params[key] else { return nil }
+        if case .null = raw { return nil }
+        guard case .int(let value) = raw else {
+            throw GateError(code: "invalid_params", message: "Param '\(key)' must be an integer")
+        }
+        guard let exact = Int(exactly: value) else {
+            throw GateError(code: "invalid_params", message: "Param '\(key)' is out of range")
+        }
+        return exact
+    }
+
+    private static func redactedTarget(op: String, params: [String: JSONValue]) -> String? {
+        switch op {
+        case "files.open", "files.read", "files.list":
+            return params["path"]?.stringValue
+        case "automation.run":
+            return params["target_app"]?.stringValue
+        case "screen.snap", "screen.stream.start":
+            if let wid = params["window_id"]?.intValue {
+                return "window:\(wid)"
+            }
+            if let did = params["display_id"]?.intValue {
+                return "display:\(did)"
+            }
+            return nil
+        case "audio.record":
+            return params["source"]?.stringValue ?? "mic"
+        case "camera.snap", "camera.stream.start":
+            return params["device_id"]?.stringValue
+        case "ax.click":
+            if let x = params["x"]?.doubleValue, let y = params["y"]?.doubleValue {
+                return String(format: "%.1f,%.1f", x, y)
+            }
+            return nil
+        default:
+            return nil
+        }
     }
 
     private func encodeToJSONValue<T: Encodable>(_ value: T) -> JSONValue {
@@ -563,6 +851,7 @@ public final class GateAppModel: ObservableObject {
     @Published public private(set) var logs: [RequestLogEntry] = []
     public let socketPath: String
     public let tokenPath: String
+    public let auditLogPath = MacGatePaths.auditLogPath
     @Published public private(set) var lastError: String?
 
     public var httpBridgeEnabled: Bool { httpBridgeRunning }
@@ -574,6 +863,9 @@ public final class GateAppModel: ObservableObject {
     private let accessibilityProvider = AccessibilityProvider()
     private let automationProvider = AutomationProvider()
     private let filesProvider = FilesProvider()
+    private let auditLogger = AuditLogger()
+    private let approvalGate = ApprovalGate()
+    private let pickerProvider = PickerProvider()
     private let loginItemManager = LoginItemManager()
     private let tailscaleHelper = TailscaleHelper()
     private let httpBridgeStateLock = OSAllocatedUnfairLock(
@@ -620,6 +912,9 @@ public final class GateAppModel: ObservableObject {
                 accessibilityProvider: accessibilityProvider,
                 automationProvider: automationProvider,
                 filesProvider: filesProvider,
+                auditLogger: auditLogger,
+                approvalGate: approvalGate,
+                pickerProvider: pickerProvider,
                 loginItemManager: loginItemManager,
                 tailscaleHelper: tailscaleHelper,
                 httpBridgeEnabled: auth.config.enableHTTPBridge,
@@ -825,7 +1120,11 @@ public final class GateAppModel: ObservableObject {
     public func createScopedToken(
         name: String,
         scopes: [String],
-        allowedPaths: [String]? = nil
+        allowedPaths: [String]? = nil,
+        allowedApps: [String]? = nil,
+        requireApprovalScopes: [String]? = nil,
+        ttlSeconds: Int? = nil,
+        maxUses: Int? = nil
     ) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -840,7 +1139,11 @@ public final class GateAppModel: ObservableObject {
             let created = try authenticator.tokenStore.createToken(
                 name: trimmed,
                 scopes: scopes,
-                allowedPaths: allowedPaths
+                allowedPaths: allowedPaths,
+                allowedApps: allowedApps,
+                requireApprovalScopes: requireApprovalScopes,
+                ttlSeconds: ttlSeconds,
+                maxUses: maxUses
             )
             copyToPasteboard(created.plaintext)
             lastError = nil
@@ -871,6 +1174,24 @@ public final class GateAppModel: ObservableObject {
 
     public func copySocketPath() {
         copyToPasteboard(socketPath)
+    }
+
+    public func revealAuditLog() {
+        let fm = FileManager.default
+        let logURL = URL(fileURLWithPath: auditLogPath)
+        if fm.fileExists(atPath: auditLogPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([logURL])
+        } else {
+            let dirURL = logURL.deletingLastPathComponent()
+            if !fm.fileExists(atPath: dirURL.path) {
+                try? fm.createDirectory(
+                    at: dirURL,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+            NSWorkspace.shared.open(dirURL)
+        }
     }
 
     public func copyTailscaleURL() {

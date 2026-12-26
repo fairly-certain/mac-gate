@@ -182,3 +182,19 @@ Loopback-only HTTP/1.1 adapter (`127.0.0.1:7337` by default, configurable in `co
    ```
    (Also accepts top-level `"url"` + `"token"` shorthand.)
 5. Live Tailscale peer discovery (`tailscale status --json` -> probe online peers' `https://<dns>:9443/v1/health`).
+
+
+## Phase 4 Extensions: App-Scoped, Ephemeral TTL/Uses, Approvals, Audit, Pickers
+
+### Extended `tokens.create` Params
+- `name`: string (required)
+- `scopes`: `[string]` (required; includes new `"pick"` scope for Powerbox file picker)
+- `allowed_paths`: `[string]?` (canonical path prefix restriction for `files.*`)
+- `allowed_apps`: `[string]?` (case-insensitive bundle ID or app display name restriction for `screen.*`, `ax.*`, and `automation.run`; when set, full-display `screen.snap` and `screen.stream.start` are denied and `screen.snap` requires a `window_id` owned by an allowed app)
+- `ttl_seconds`: `int?` (`1...31536000`, sets `expires_at`)
+- `max_uses`: `int?` (`1...1000000`, counts non-`status` requests atomically; exhausted tokens return `unauthorized`)
+- `require_approval`: `[string]?` (scopes requiring interactive `LAContext` Touch ID / Watch / password approval before execution; denial returns `error.code = "approval_denied"`, HTTP `403`)
+
+### New Operations
+- `audit.tail`: Admin-only (`*` scope). Params `{ "limit"?: int (1..500, default 50) }`. Returns `{ "path": string, "entries": [AuditReceipt] }`. Audit receipts are written as redacted JSONL (`0600`) to `~/Library/Application Support/mac-gate/audit.jsonl` (rotated at 5 MiB to `audit.jsonl.1`) and never log raw tokens, frames, typed text, or AppleScript source.
+- `pick.file`: Scope `pick` (or `files:read`). Params `{ "prompt"?: string, "allow_multiple"?: bool (default false), "can_choose_directories"?: bool (default false), "open_fd"?: bool (default false) }`. Shows native macOS `NSOpenPanel` (Powerbox) without requiring standing Full Disk Access. Returns `{ "cancelled": bool, "paths": [string] }` (and attaches an `SCM_RIGHTS` FD when `open_fd == true` and exactly 1 regular file is chosen on the local Unix socket).

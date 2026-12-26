@@ -308,6 +308,16 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
 
             let params = rpcReq.params ?? [:]
+            if op == "pick.file" && params["open_fd"]?.boolValue == true {
+                sendJSONError(
+                    fd: connection.fd,
+                    status: 400,
+                    reason: "Bad Request",
+                    code: "http_unsupported",
+                    message: "pick.file with open_fd=true is local-socket only; omit open_fd over HTTP"
+                )
+                return
+            }
             let caller = buildCallerIdentity(from: request.headers)
             let gateReq = GateRequest(op: op, token: bearerToken, params: params)
             dispatchRPC(fd: connection.fd, op: op, params: params, gateRequest: gateReq, caller: caller)
@@ -682,7 +692,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         switch code {
         case "unauthorized":
             return (401, "Unauthorized")
-        case "scope_denied", "permission_denied", "forbidden":
+        case "scope_denied", "permission_denied", "forbidden", "approval_denied":
             return (403, "Forbidden")
         case "not_found":
             return (404, "Not Found")

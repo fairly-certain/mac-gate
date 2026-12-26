@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("Security"),
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")

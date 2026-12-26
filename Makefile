@@ -8,13 +8,14 @@ install:
 
 check:
 	swift build -c release
-	python3 -m py_compile clients/macgate_client.py clients/macgate_universal.py clients/test_camera_and_screen.py clients/test_ax_and_files.py clients/test_phase2.py clients/test_phase3.py
-	bash -n scripts/build-app.sh scripts/run-tests.sh scripts/macgate-bridge.sh
+	python3 -m py_compile clients/macgate_client.py clients/macgate_universal.py clients/test_camera_and_screen.py clients/test_ax_and_files.py clients/test_phase2.py clients/test_phase3.py clients/test_phase4.py
+	bash -n scripts/build-app.sh scripts/run-tests.sh scripts/macgate-bridge.sh scripts/macgate-sandbox-env.sh scripts/package-release.sh
 
 test:
 	./scripts/run-tests.sh
 	uv run --project clients python clients/test_phase2.py
 	uv run --project clients python clients/test_phase3.py
+	uv run --project clients python clients/test_phase4.py
 
 clean:
-	rm -rf .build build
+	rm -rf .build build dist

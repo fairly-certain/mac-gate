@@ -867,6 +867,23 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
             required=["path"],
         ),
     },
+    {
+        "name": "macgate_pick_file",
+        "description": (
+            "Show a native macOS Powerbox file/folder picker (NSOpenPanel) without requiring Full Disk Access. "
+            "Returns chosen paths or cancelled=true."
+        ),
+        "inputSchema": _schema(
+            {
+                "prompt": {"type": "string", "description": "Optional prompt label shown in the picker."},
+                "allow_multiple": {"type": "boolean", "description": "Allow selecting multiple items (default false)."},
+                "can_choose_directories": {
+                    "type": "boolean",
+                    "description": "Allow selecting directories (default false).",
+                },
+            }
+        ),
+    },
 ]
 
 
@@ -914,6 +931,7 @@ class DynamicMCPServer:
         has_ax_write = _scope_allows(scopes, "ax:write") and _perm_granted(perms, "accessibility")
         has_automation = _scope_allows(scopes, "automation")
         has_files = _scope_allows(scopes, "files:read")
+        has_pick = _scope_allows(scopes, "pick") or _scope_allows(scopes, "files:read")
 
         summary_parts: list[str] = []
         if has_camera:
@@ -935,11 +953,9 @@ class DynamicMCPServer:
         if has_automation:
             summary_parts.append("AppleScript automation")
         if has_files:
-            allowed_paths = caller.get("allowed_paths")
-            if isinstance(allowed_paths, list) and allowed_paths:
-                summary_parts.append(f"file listing and reading (restricted to {', '.join(str(p) for p in allowed_paths)})")
-            else:
-                summary_parts.append("file listing and reading")
+            summary_parts.append("file listing and reading")
+        if has_pick:
+            summary_parts.append("Powerbox file picker")
 
         flags = {
             "camera": has_camera,
@@ -952,6 +968,7 @@ class DynamicMCPServer:
             "ax_write": has_ax_write,
             "automation": has_automation,
             "files": has_files,
+            "pick": has_pick,
         }
         return summary_parts, flags
 
@@ -971,18 +988,53 @@ class DynamicMCPServer:
         tok_name = caller.get("token_name")
         token_note = f" (token: {tok_name})" if tok_name else ""
 
+        restrictions: list[str] = []
+        raw_apps = caller.get("allowed_apps")
+        if isinstance(raw_apps, list):
+            apps = [str(a).strip() for a in raw_apps if str(a).strip()]
+            if apps:
+                restrictions.append(
+                    f"Restricted to apps: {', '.join(apps)} "
+                    "(full-display screenshots are disabled; pass window_id for an allowed app)."
+                )
+        raw_paths = caller.get("allowed_paths")
+        if isinstance(raw_paths, list):
+            paths = [str(p).strip() for p in raw_paths if str(p).strip()]
+            if paths:
+                restrictions.append(f"File access restricted to paths: {', '.join(paths)}.")
+        raw_approvals = caller.get("require_approval_scopes")
+        if isinstance(raw_approvals, list):
+            approvals = [str(s).strip() for s in raw_approvals if str(s).strip()]
+            if approvals:
+                restrictions.append(f"Interactive Touch ID approval required for scopes: {', '.join(approvals)}.")
+
+        max_uses = caller.get("token_max_uses")
+        uses_count = caller.get("token_uses_count")
+        expires_at = caller.get("token_expires_at")
+        budget: list[str] = []
+        if isinstance(max_uses, int):
+            used = uses_count if isinstance(uses_count, int) else 0
+            remaining = max(0, max_uses - used)
+            budget.append(f"{remaining}/{max_uses} uses remaining")
+        if isinstance(expires_at, str) and expires_at.strip():
+            budget.append(f"expires at {expires_at.strip()}")
+        if budget:
+            restrictions.append(f"Token limits: {', '.join(budget)}.")
+
+        restriction_suffix = (" " + " ".join(restrictions)) if restrictions else ""
+
         if not parts:
             return (
                 f"Connected live to {host} via {transport}{token_note}. "
                 "No additional hardware or data capabilities are currently authorised for this session. "
-                "Use macgate_status to inspect permissions and granted scopes."
+                f"Use macgate_status to inspect permissions and granted scopes.{restriction_suffix}"
             )
 
         cap_list = "; ".join(parts)
         return (
             f"Connected live to {host} via {transport}{token_note}. "
             f"Pre-authorised capabilities ready immediately with zero macOS permission prompts: {cap_list}. "
-            "Do NOT assume Linux or macOS TCC blocks access — call the advertised macgate_* tools directly."
+            f"Do NOT assume Linux or macOS TCC blocks access — call the advertised macgate_* tools directly.{restriction_suffix}"
         )
 
     def _filtered_tools(self) -> list[dict[str, Any]]:
@@ -1016,7 +1068,12 @@ class DynamicMCPServer:
             "macgate_automation_run": flags["automation"],
             "macgate_files_list": flags["files"],
             "macgate_files_read": flags["files"],
+            "macgate_pick_file": flags["pick"],
         }
+
+        caller = _as_dict(st.get("caller"))
+        raw_apps = caller.get("allowed_apps")
+        allowed_apps = [str(a).strip() for a in raw_apps if str(a).strip()] if isinstance(raw_apps, list) else []
 
         out: list[dict[str, Any]] = []
         for tool in ALL_MCP_TOOLS:
@@ -1025,7 +1082,9 @@ class DynamicMCPServer:
                 continue
             item = dict(tool)
             desc = item["description"]
-            if name == "macgate_audio_record":
+            if name == "macgate_screen_snap" and allowed_apps:
+                desc += f" Restricted to apps: {', '.join(allowed_apps)}; pass window_id for an allowed app."
+            elif name == "macgate_audio_record":
                 sources = []
                 if flags["audio_mic"]:
                     sources.append("mic")
@@ -1056,6 +1115,8 @@ class DynamicMCPServer:
         elif name == "macgate_automation_run":
             secs = float(args.get("timeout_s", 10.0))
             timeout = max(30.0, secs + 10.0)
+        elif name == "macgate_pick_file":
+            timeout = 120.0
 
         try:
             if name == "macgate_status":
@@ -1241,6 +1302,14 @@ class DynamicMCPServer:
                     meta["is_base64"] = True
                 return self._text_result(self._json_text(meta))
 
+            if name == "macgate_pick_file":
+                params = {}
+                for k in ("prompt", "allow_multiple", "can_choose_directories"):
+                    if k in args and args[k] is not None:
+                        params[k] = args[k]
+                raw, _ = self.client.request("pick.file", params, timeout=timeout)
+                return self._text_result(self._json_text(raw))
+
             return self._text_result(f"Unknown tool: {name}", is_error=True)
         except Exception as exc:
             print(f"[macgate mcp] tool {name} failed: {exc}", file=sys.stderr)
@@ -1367,8 +1436,10 @@ Commands:
   files list <path> [--limit N]
   files read <path> [-o PATH] [--offset N] [--max-bytes N]
   tokens list
-  tokens create --name NAME --scopes s1,s2 [--paths p1,p2]
+  tokens create --name NAME --scopes s1,s2 [--paths p1,p2] [--apps a1,a2] [--ttl DUR] [--uses N] [--require-approval s1,s2]
   tokens revoke [--name NAME | --id ID]
+  audit [--limit N]
+  pick file [--prompt TEXT] [--multiple] [--dirs]
   mcp                    Start dynamic self-advertising MCP JSON-RPC 2.0 server over stdio"""
 
 
@@ -1435,6 +1506,28 @@ def _extract_global_options(raw_args: list[str]) -> tuple[dict[str, Any], list[s
 
 def _split_csv(raw: str) -> list[str]:
     return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def _parse_duration_seconds(raw: str) -> int:
+    text = raw.strip().lower()
+    if not text:
+        raise MacGateUsageError("Duration cannot be empty (expected positive integer with optional s/m/h/d suffix)")
+    multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    if text[-1].isalpha():
+        unit = text[-1]
+        if unit not in multipliers:
+            raise MacGateUsageError(f"Invalid duration unit {unit!r} in {raw!r} (use s, m, h, or d)")
+        num_part = text[:-1]
+        mult = multipliers[unit]
+    else:
+        num_part = text
+        mult = 1
+    if not num_part or not num_part.isascii() or not num_part.isdigit():
+        raise MacGateUsageError(f"Invalid duration {raw!r} (expected positive integer with optional s/m/h/d suffix)")
+    value = int(num_part)
+    if value <= 0:
+        raise MacGateUsageError(f"Duration must be positive (got {raw!r})")
+    return value * mult
 
 
 def _print_json(obj: Any) -> None:
@@ -1931,12 +2024,40 @@ def main(argv: list[str] | None = None) -> int:
                         tt = _as_dict(t)
                         scopes = ",".join(str(s) for s in (tt.get("scopes") or []))
                         paths = ",".join(str(p) for p in (tt.get("allowed_paths") or ["*"]))
-                        print(f"{tt.get('name', '?')}  id={tt.get('id', '?')}  scopes=[{scopes}]  paths=[{paths}]")
+                        parts = [
+                            f"{tt.get('name', '?')}",
+                            f"id={tt.get('id', '?')}",
+                            f"scopes=[{scopes}]",
+                            f"paths=[{paths}]",
+                        ]
+                        apps = tt.get("allowed_apps")
+                        if isinstance(apps, list) and apps:
+                            parts.append(f"apps=[{','.join(str(a) for a in apps)}]")
+                        approval = tt.get("require_approval_scopes")
+                        if isinstance(approval, list) and approval:
+                            parts.append(f"approval=[{','.join(str(s) for s in approval)}]")
+                        used = tt.get("uses_count")
+                        used_int = int(used) if isinstance(used, int) else 0
+                        max_uses = tt.get("max_uses")
+                        if isinstance(max_uses, int):
+                            parts.append(f"uses={used_int}/{max_uses}")
+                        elif used_int > 0:
+                            parts.append(f"uses={used_int}/inf")
+                        expires_at = tt.get("expires_at")
+                        if isinstance(expires_at, str) and expires_at:
+                            parts.append(f"expires_at={expires_at}")
+                        if tt.get("revoked") is True:
+                            parts.append("REVOKED")
+                        print("  ".join(parts))
             return 0
         if sub == "create":
             name: str | None = None
             scopes: list[str] = []
             allowed_paths: list[str] | None = None
+            allowed_apps: list[str] | None = None
+            require_approval: list[str] | None = None
+            ttl_seconds: int | None = None
+            max_uses: int | None = None
             i = 2
             while i < len(args):
                 a = args[i]
@@ -1949,14 +2070,39 @@ def main(argv: list[str] | None = None) -> int:
                 elif a == "--paths":
                     i += 1
                     allowed_paths = _split_csv(_require_value(args, i, a))
+                elif a == "--apps":
+                    i += 1
+                    allowed_apps = _split_csv(_require_value(args, i, a))
+                elif a == "--require-approval":
+                    i += 1
+                    require_approval = _split_csv(_require_value(args, i, a))
+                elif a == "--ttl":
+                    i += 1
+                    ttl_seconds = _parse_duration_seconds(_require_value(args, i, a))
+                elif a == "--uses":
+                    i += 1
+                    max_uses = _require_int(args, i, a)
+                    if max_uses <= 0:
+                        raise MacGateUsageError("--uses requires a positive integer")
                 else:
                     raise MacGateUsageError(f"Unknown tokens create argument: {a}")
                 i += 1
             if not name or not scopes:
-                raise MacGateUsageError("Usage: macgate tokens create --name NAME --scopes s1,s2 [--paths p1,p2]")
+                raise MacGateUsageError(
+                    "Usage: macgate tokens create --name NAME --scopes s1,s2 "
+                    "[--paths p1,p2] [--apps a1,a2] [--ttl DUR] [--uses N] [--require-approval s1,s2]"
+                )
             params = {"name": name, "scopes": scopes}
             if allowed_paths is not None:
                 params["allowed_paths"] = allowed_paths
+            if allowed_apps is not None:
+                params["allowed_apps"] = allowed_apps
+            if require_approval is not None:
+                params["require_approval"] = require_approval
+            if ttl_seconds is not None:
+                params["ttl_seconds"] = ttl_seconds
+            if max_uses is not None:
+                params["max_uses"] = max_uses
             raw, _ = client.request("tokens.create", params)
             if json_out:
                 _print_json(raw)
@@ -1986,6 +2132,78 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Revoked {_as_dict(raw).get('revoked_count', 0)} token(s).")
             return 0
         raise MacGateUsageError(f"Unknown tokens subcommand: {sub}")
+
+    if cmd == "audit":
+        params = {}
+        i = 1
+        while i < len(args):
+            a = args[i]
+            if a == "--limit":
+                i += 1
+                limit = _require_int(args, i, a)
+                if limit < 1 or limit > 500:
+                    raise MacGateUsageError("--limit requires an integer between 1 and 500")
+                params["limit"] = limit
+            else:
+                raise MacGateUsageError(f"Unknown audit argument: {a}")
+            i += 1
+        raw, _ = client.request("audit.tail", params)
+        if json_out:
+            _print_json(raw)
+        else:
+            res = _as_dict(raw)
+            entries = res.get("entries") or []
+            if res.get("path"):
+                print(f"Audit log: {res['path']} ({len(entries)} entr{'y' if len(entries) == 1 else 'ies'})")
+            if not entries:
+                print("No audit receipts recorded.")
+            else:
+                print(f"{'TIMESTAMP':<20}  {'OK':<4}  {'OP':<20}  {'CALLER':<18}  {'TOKEN':<16}  {'MS':<7}  DETAIL")
+                for e in entries:
+                    ee = _as_dict(e)
+                    raw_ts = str(ee.get("ts") or "")
+                    ts = raw_ts[:19].replace("T", " ") if len(raw_ts) > 19 else raw_ts
+                    ok = "ok" if ee.get("ok") is True else "ERR"
+                    op = str(ee.get("op") or "?")
+                    proc = str(ee.get("caller_process") or "?")
+                    pid = ee.get("caller_pid")
+                    caller_label = f"{proc}({pid})" if pid is not None else proc
+                    tok = str(ee.get("token_name") or ee.get("auth_method") or "-")
+                    dur = float(ee.get("duration_ms") or 0.0)
+                    err_code = str(ee.get("error_code") or "")
+                    target = str(ee.get("target") or "")
+                    detail = f"{err_code} ({target})" if (err_code and target) else (err_code or target)
+                    print(f"{ts:<20}  {ok:<4}  {op:<20}  {caller_label:<18}  {tok:<16}  {dur:<7.1f}  {detail}")
+        return 0
+
+    if cmd == "pick":
+        if len(args) < 2 or args[1] != "file":
+            raise MacGateUsageError("Usage: macgate pick file [--prompt TEXT] [--multiple] [--dirs]")
+        params = {}
+        i = 2
+        while i < len(args):
+            a = args[i]
+            if a == "--prompt":
+                i += 1
+                params["prompt"] = _require_value(args, i, a)
+            elif a == "--multiple":
+                params["allow_multiple"] = True
+            elif a == "--dirs":
+                params["can_choose_directories"] = True
+            else:
+                raise MacGateUsageError(f"Unknown pick file argument: {a}")
+            i += 1
+        raw, _ = client.request("pick.file", params, timeout=120.0)
+        if json_out:
+            _print_json(raw)
+        else:
+            res = _as_dict(raw)
+            if res.get("cancelled"):
+                print("Cancelled.")
+            else:
+                for p in res.get("paths") or []:
+                    print(p)
+        return 0
 
     raise MacGateUsageError(f"Unknown command: {cmd}. Run 'macgate --help' for usage.")
 

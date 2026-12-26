@@ -21,6 +21,10 @@ public enum MacGatePaths {
         appSupportDir.appendingPathComponent("tokens.json").path
     }
 
+    public static var auditLogPath: String {
+        appSupportDir.appendingPathComponent("audit.jsonl").path
+    }
+
     public static var configPath: String {
         appSupportDir.appendingPathComponent("config.json").path
     }
@@ -51,6 +55,11 @@ public struct CallerIdentity: Codable, Sendable {
     public var tokenName: String?
     public var grantedScopes: [String]
     public var allowedPaths: [String]?
+    public var allowedApps: [String]?
+    public var requireApprovalScopes: [String]?
+    public var tokenExpiresAt: Date?
+    public var tokenMaxUses: Int?
+    public var tokenUsesCount: Int?
 
     public init(
         pid: Int32,
@@ -65,7 +74,12 @@ public struct CallerIdentity: Codable, Sendable {
         authMethod: AuthMethod = .denied,
         tokenName: String? = nil,
         grantedScopes: [String] = [],
-        allowedPaths: [String]? = nil
+        allowedPaths: [String]? = nil,
+        allowedApps: [String]? = nil,
+        requireApprovalScopes: [String]? = nil,
+        tokenExpiresAt: Date? = nil,
+        tokenMaxUses: Int? = nil,
+        tokenUsesCount: Int? = nil
     ) {
         self.pid = pid
         self.uid = uid
@@ -80,6 +94,11 @@ public struct CallerIdentity: Codable, Sendable {
         self.tokenName = tokenName
         self.grantedScopes = grantedScopes
         self.allowedPaths = allowedPaths
+        self.allowedApps = allowedApps
+        self.requireApprovalScopes = requireApprovalScopes
+        self.tokenExpiresAt = tokenExpiresAt
+        self.tokenMaxUses = tokenMaxUses
+        self.tokenUsesCount = tokenUsesCount
     }
 
     enum CodingKeys: String, CodingKey {
@@ -94,6 +113,11 @@ public struct CallerIdentity: Codable, Sendable {
         case tokenName = "token_name"
         case grantedScopes = "granted_scopes"
         case allowedPaths = "allowed_paths"
+        case allowedApps = "allowed_apps"
+        case requireApprovalScopes = "require_approval_scopes"
+        case tokenExpiresAt = "token_expires_at"
+        case tokenMaxUses = "token_max_uses"
+        case tokenUsesCount = "token_uses_count"
     }
 }
 
@@ -103,6 +127,11 @@ public struct ScopedTokenRecord: Codable, Sendable, Identifiable {
     public let tokenHash: String
     public let scopes: [String]
     public let allowedPaths: [String]?
+    public let allowedApps: [String]?
+    public let requireApprovalScopes: [String]?
+    public let expiresAt: Date?
+    public let maxUses: Int?
+    public var usesCount: Int
     public let createdAt: Date
     public var revoked: Bool
 
@@ -112,6 +141,11 @@ public struct ScopedTokenRecord: Codable, Sendable, Identifiable {
         tokenHash: String,
         scopes: [String],
         allowedPaths: [String]? = nil,
+        allowedApps: [String]? = nil,
+        requireApprovalScopes: [String]? = nil,
+        expiresAt: Date? = nil,
+        maxUses: Int? = nil,
+        usesCount: Int = 0,
         createdAt: Date = Date(),
         revoked: Bool = false
     ) {
@@ -120,6 +154,11 @@ public struct ScopedTokenRecord: Codable, Sendable, Identifiable {
         self.tokenHash = tokenHash
         self.scopes = scopes
         self.allowedPaths = allowedPaths
+        self.allowedApps = allowedApps
+        self.requireApprovalScopes = requireApprovalScopes
+        self.expiresAt = expiresAt
+        self.maxUses = maxUses
+        self.usesCount = usesCount
         self.createdAt = createdAt
         self.revoked = revoked
     }
@@ -128,7 +167,28 @@ public struct ScopedTokenRecord: Codable, Sendable, Identifiable {
         case id, name, scopes, revoked
         case tokenHash = "token_hash"
         case allowedPaths = "allowed_paths"
+        case allowedApps = "allowed_apps"
+        case requireApprovalScopes = "require_approval_scopes"
+        case expiresAt = "expires_at"
+        case maxUses = "max_uses"
+        case usesCount = "uses_count"
         case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.tokenHash = try c.decode(String.self, forKey: .tokenHash)
+        self.scopes = try c.decode([String].self, forKey: .scopes)
+        self.allowedPaths = try c.decodeIfPresent([String].self, forKey: .allowedPaths)
+        self.allowedApps = try c.decodeIfPresent([String].self, forKey: .allowedApps)
+        self.requireApprovalScopes = try c.decodeIfPresent([String].self, forKey: .requireApprovalScopes)
+        self.expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        self.maxUses = try c.decodeIfPresent(Int.self, forKey: .maxUses)
+        self.usesCount = try c.decodeIfPresent(Int.self, forKey: .usesCount) ?? 0
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
     }
 }
 
@@ -137,6 +197,11 @@ public struct ScopedTokenInfo: Codable, Sendable, Identifiable, Equatable {
     public let name: String
     public let scopes: [String]
     public let allowedPaths: [String]?
+    public let allowedApps: [String]?
+    public let requireApprovalScopes: [String]?
+    public let expiresAt: Date?
+    public let maxUses: Int?
+    public let usesCount: Int
     public let createdAt: Date
     public let revoked: Bool
 
@@ -145,6 +210,11 @@ public struct ScopedTokenInfo: Codable, Sendable, Identifiable, Equatable {
         self.name = record.name
         self.scopes = record.scopes
         self.allowedPaths = record.allowedPaths
+        self.allowedApps = record.allowedApps
+        self.requireApprovalScopes = record.requireApprovalScopes
+        self.expiresAt = record.expiresAt
+        self.maxUses = record.maxUses
+        self.usesCount = record.usesCount
         self.createdAt = record.createdAt
         self.revoked = record.revoked
     }
@@ -154,6 +224,11 @@ public struct ScopedTokenInfo: Codable, Sendable, Identifiable, Equatable {
         name: String,
         scopes: [String],
         allowedPaths: [String]?,
+        allowedApps: [String]? = nil,
+        requireApprovalScopes: [String]? = nil,
+        expiresAt: Date? = nil,
+        maxUses: Int? = nil,
+        usesCount: Int = 0,
         createdAt: Date,
         revoked: Bool
     ) {
@@ -161,6 +236,11 @@ public struct ScopedTokenInfo: Codable, Sendable, Identifiable, Equatable {
         self.name = name
         self.scopes = scopes
         self.allowedPaths = allowedPaths
+        self.allowedApps = allowedApps
+        self.requireApprovalScopes = requireApprovalScopes
+        self.expiresAt = expiresAt
+        self.maxUses = maxUses
+        self.usesCount = usesCount
         self.createdAt = createdAt
         self.revoked = revoked
     }
@@ -168,7 +248,69 @@ public struct ScopedTokenInfo: Codable, Sendable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, name, scopes, revoked
         case allowedPaths = "allowed_paths"
+        case allowedApps = "allowed_apps"
+        case requireApprovalScopes = "require_approval_scopes"
+        case expiresAt = "expires_at"
+        case maxUses = "max_uses"
+        case usesCount = "uses_count"
         case createdAt = "created_at"
+    }
+}
+
+public struct AuditReceipt: Codable, Sendable, Identifiable {
+    public let id: String
+    public let ts: Date
+    public let op: String
+    public let callerProcess: String
+    public let callerPID: Int32
+    public let authMethod: AuthMethod
+    public let tokenName: String?
+    public let signingID: String?
+    public let scope: String
+    public let target: String?
+    public let ok: Bool
+    public let errorCode: String?
+    public let durationMs: Double
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        ts: Date = Date(),
+        op: String,
+        callerProcess: String,
+        callerPID: Int32,
+        authMethod: AuthMethod,
+        tokenName: String? = nil,
+        signingID: String? = nil,
+        scope: String,
+        target: String? = nil,
+        ok: Bool,
+        errorCode: String? = nil,
+        durationMs: Double
+    ) {
+        self.id = id
+        self.ts = ts
+        self.op = op
+        self.callerProcess = callerProcess
+        self.callerPID = callerPID
+        self.authMethod = authMethod
+        self.tokenName = tokenName
+        self.signingID = signingID
+        self.scope = scope
+        self.target = target
+        self.ok = ok
+        self.errorCode = errorCode
+        self.durationMs = durationMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, ts, op, scope, target, ok
+        case callerProcess = "caller_process"
+        case callerPID = "caller_pid"
+        case authMethod = "auth_method"
+        case tokenName = "token_name"
+        case signingID = "signing_id"
+        case errorCode = "error_code"
+        case durationMs = "duration_ms"
     }
 }
 

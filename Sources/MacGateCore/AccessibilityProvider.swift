@@ -2,6 +2,18 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+public struct AppTargetInfo: Sendable {
+    public let pid: Int32
+    public let appName: String?
+    public let bundleID: String?
+
+    public init(pid: Int32, appName: String?, bundleID: String?) {
+        self.pid = pid
+        self.appName = appName
+        self.bundleID = bundleID
+    }
+}
+
 public final class AccessibilityProvider: @unchecked Sendable {
     // kAXTrustedCheckOptionPrompt is imported as a mutable C global CFString in Swift 6,
     // which fails strict concurrency checks. Its documented constant value is stable.
@@ -18,6 +30,83 @@ public final class AccessibilityProvider: @unchecked Sendable {
     public func requestPermission(prompt: Bool) -> Bool {
         let options = [Self.trustedCheckOptionPromptKey: prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
+    }
+
+    public func frontmostAppInfo() -> AppTargetInfo? {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            return nil
+        }
+        return AppTargetInfo(
+            pid: app.processIdentifier,
+            appName: app.localizedName,
+            bundleID: app.bundleIdentifier
+        )
+    }
+
+    public func appInfo(forPID pid: Int32) -> AppTargetInfo? {
+        guard let app = NSRunningApplication(processIdentifier: pid) else {
+            return nil
+        }
+        return AppTargetInfo(
+            pid: app.processIdentifier,
+            appName: app.localizedName,
+            bundleID: app.bundleIdentifier
+        )
+    }
+
+    public func appInfo(atPoint x: Double, y: Double) -> AppTargetInfo? {
+        guard x.isFinite, y.isFinite else {
+            return nil
+        }
+        let point = CGPoint(x: x, y: y)
+
+        if let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] {
+            for entry in windowList {
+                let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+                guard layer >= 0 else { continue }
+
+                if let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 {
+                    continue
+                }
+
+                guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                      bounds.contains(point) else {
+                    continue
+                }
+
+                guard let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      ownerPID > 0 else {
+                    continue
+                }
+
+                if let info = appInfo(forPID: ownerPID) {
+                    return info
+                }
+                return AppTargetInfo(
+                    pid: ownerPID,
+                    appName: entry[kCGWindowOwnerName as String] as? String,
+                    bundleID: nil
+                )
+            }
+        }
+
+        if AXIsProcessTrusted() {
+            let systemWide = AXUIElementCreateSystemWide()
+            var element: AXUIElement?
+            let err = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &element)
+            if err == .success, let element {
+                var pid: pid_t = 0
+                if AXUIElementGetPid(element, &pid) == .success {
+                    return appInfo(forPID: pid)
+                }
+            }
+        }
+
+        return nil
     }
 
     public func focusedInfo(maxDepth: Int, maxNodes: Int) throws -> JSONValue {
@@ -69,11 +158,28 @@ public final class AccessibilityProvider: @unchecked Sendable {
     }
 
     public func listWindows(maxApps: Int) throws -> JSONValue {
+        try listWindows(maxApps: maxApps, allowedApps: nil)
+    }
+
+    public func listWindows(maxApps: Int, allowedApps: [String]?) throws -> JSONValue {
         try requireTrusted()
 
         let clampedApps = max(1, min(100, maxApps))
+        let allowedSet: Set<String>? = allowedApps.map { apps in
+            Set(apps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        }
+
         let regularApps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
+            .filter { app in
+                guard app.activationPolicy == .regular else { return false }
+                guard let allowedSet else { return true }
+                guard !allowedSet.isEmpty else { return false }
+                let nameMatch = app.localizedName
+                    .map { allowedSet.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) } ?? false
+                let bundleMatch = app.bundleIdentifier
+                    .map { allowedSet.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) } ?? false
+                return nameMatch || bundleMatch
+            }
             .prefix(clampedApps)
 
         var results: [JSONValue] = []

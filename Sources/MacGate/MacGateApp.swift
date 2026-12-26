@@ -298,6 +298,13 @@ private struct GatePanelView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
+                                    if let summary = restrictionSummary(for: info) {
+                                        Text(summary)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(isExpiredOrExhausted(info) ? Color.orange : Color.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
                                 }
                                 Spacer(minLength: 4)
                                 Button("Revoke") {
@@ -360,6 +367,10 @@ private struct GatePanelView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                Button("Audit Log") {
+                    model.revealAuditLog()
+                }
+                .controlSize(.mini)
             }
 
             if model.logs.isEmpty {
@@ -394,6 +405,42 @@ private struct GatePanelView: View {
             }
             .controlSize(.small)
         }
+    }
+
+    private func restrictionSummary(for info: ScopedTokenInfo) -> String? {
+        var parts: [String] = []
+        if let apps = info.allowedApps, !apps.isEmpty {
+            parts.append("apps: \(apps.joined(separator: ","))")
+        }
+        if let paths = info.allowedPaths, !paths.isEmpty {
+            parts.append("paths: \(paths.count)")
+        }
+        if let approval = info.requireApprovalScopes, !approval.isEmpty {
+            parts.append("approval: \(approval.joined(separator: ","))")
+        }
+        if let maxUses = info.maxUses {
+            parts.append("uses: \(info.usesCount)/\(maxUses)")
+        }
+        if let expiresAt = info.expiresAt {
+            if expiresAt <= Date() {
+                parts.append("expired")
+            } else {
+                let formatter = RelativeDateTimeFormatter()
+                formatter.unitsStyle = .abbreviated
+                parts.append("exp: \(formatter.localizedString(for: expiresAt, relativeTo: Date()))")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func isExpiredOrExhausted(_ info: ScopedTokenInfo) -> Bool {
+        if let expiresAt = info.expiresAt, expiresAt <= Date() {
+            return true
+        }
+        if let maxUses = info.maxUses, info.usesCount >= maxUses {
+            return true
+        }
+        return false
     }
 
     private var statusText: String {

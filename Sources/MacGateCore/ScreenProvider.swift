@@ -6,6 +6,28 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+public struct WindowOwnerInfo: Sendable {
+    public let windowID: UInt32
+    public let appName: String?
+    public let bundleID: String?
+    public let pid: Int32
+    public let title: String?
+
+    public init(
+        windowID: UInt32,
+        appName: String?,
+        bundleID: String?,
+        pid: Int32,
+        title: String?
+    ) {
+        self.windowID = windowID
+        self.appName = appName
+        self.bundleID = bundleID
+        self.pid = pid
+        self.title = title
+    }
+}
+
 public final class ScreenProvider: NSObject, @unchecked Sendable {
     private final class ScreenStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
         let streamID: String
@@ -149,6 +171,10 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
     }
 
     public func listDisplays() async throws -> JSONValue {
+        try await listDisplays(allowedApps: nil)
+    }
+
+    public func listDisplays(allowedApps: [String]?) async throws -> JSONValue {
         guard permissionStatus() == .granted else {
             throw GateError(code: "permission_denied", message: "Screen Recording permission is not granted")
         }
@@ -168,7 +194,25 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
             ])
         }
 
-        let windows: [JSONValue] = content.windows.map { window in
+        let allowedSet: Set<String>? = allowedApps.map { apps in
+            Set(apps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        }
+
+        let filteredWindows = content.windows.filter { window in
+            guard let allowedSet else { return true }
+            guard !allowedSet.isEmpty else { return false }
+            let appName = window.owningApplication?.applicationName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let bundleID = window.owningApplication?.bundleIdentifier
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let nameMatch = appName.map { allowedSet.contains($0) } ?? false
+            let bundleMatch = bundleID.map { allowedSet.contains($0) } ?? false
+            return nameMatch || bundleMatch
+        }
+
+        let windows: [JSONValue] = filteredWindows.map { window in
             .object([
                 "window_id": .int(Int64(window.windowID)),
                 "title": .string(window.title ?? ""),
@@ -188,6 +232,31 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
             "displays": .array(displays),
             "windows": .array(windows)
         ])
+    }
+
+    public func windowOwner(windowID: UInt32) async throws -> WindowOwnerInfo? {
+        guard permissionStatus() == .granted else {
+            throw GateError(code: "permission_denied", message: "Screen Recording permission is not granted")
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            throw GateError(code: "capture_failed", message: "Failed to query shareable content: \(error.localizedDescription)")
+        }
+
+        guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+            return nil
+        }
+
+        return WindowOwnerInfo(
+            windowID: window.windowID,
+            appName: window.owningApplication?.applicationName,
+            bundleID: window.owningApplication?.bundleIdentifier,
+            pid: window.owningApplication?.processID ?? 0,
+            title: window.title
+        )
     }
 
     public func captureSnapshot(

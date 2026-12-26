@@ -161,25 +161,58 @@ public final class PeerAuthenticator: @unchecked Sendable {
         )
     }
 
-    public func authorize(caller: CallerIdentity, providedToken: String?) -> CallerIdentity {
+    public func authorize(caller: CallerIdentity, providedToken: String?, consumeUse: Bool = false) -> CallerIdentity {
+        authorizeWithReason(caller: caller, providedToken: providedToken, consumeUse: consumeUse).caller
+    }
+
+    public func authorizeWithReason(
+        caller: CallerIdentity,
+        providedToken: String?,
+        consumeUse: Bool = false
+    ) -> (caller: CallerIdentity, denialReason: String?) {
         var result = caller
         result.tokenName = nil
         result.grantedScopes = []
         result.allowedPaths = nil
+        result.allowedApps = nil
+        result.requireApprovalScopes = nil
+        result.tokenExpiresAt = nil
+        result.tokenMaxUses = nil
+        result.tokenUsesCount = nil
 
         let trimmedToken = providedToken?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let raw = trimmedToken, raw.hasPrefix("mgt_") {
-            if config.allowTokenAuth, let record = tokenStore.authenticate(plaintext: raw) {
+            // Never fall back to Team ID or local UID when an explicit mgt_ token was supplied.
+            guard config.allowTokenAuth else {
+                result.authMethod = .denied
+                return (result, "Caller is not authorized")
+            }
+            switch tokenStore.authenticate(plaintext: raw, consumeUse: consumeUse) {
+            case .valid(let record):
                 result.authMethod = .token
                 result.tokenName = record.name
                 result.grantedScopes = record.scopes
                 result.allowedPaths = record.allowedPaths
-            } else {
-                // Never fall back to Team ID or local UID when an invalid/revoked mgt_ token was supplied.
+                result.allowedApps = record.allowedApps
+                result.requireApprovalScopes = record.requireApprovalScopes
+                result.tokenExpiresAt = record.expiresAt
+                result.tokenMaxUses = record.maxUses
+                result.tokenUsesCount = record.usesCount
+                return (result, nil)
+            case .revoked:
                 result.authMethod = .denied
+                return (result, "Token revoked")
+            case .expired:
+                result.authMethod = .denied
+                return (result, "Token expired")
+            case .exhausted:
+                result.authMethod = .denied
+                return (result, "Token max_uses exhausted")
+            case .notFound:
+                result.authMethod = .denied
+                return (result, "Caller is not authorized")
             }
-            return result
         }
 
         if config.allowTokenAuth,
@@ -189,26 +222,24 @@ public final class PeerAuthenticator: @unchecked Sendable {
             result.authMethod = .token
             result.tokenName = "root"
             result.grantedScopes = ["*"]
-            result.allowedPaths = nil
+            return (result, nil)
         } else if (trimmedToken == nil || trimmedToken == ""),
                   caller.signatureValid,
                   let team = caller.teamID,
                   config.allowedTeamIDs.contains(team) {
             result.authMethod = .teamID
-            result.tokenName = nil
             result.grantedScopes = ["*"]
-            result.allowedPaths = nil
+            return (result, nil)
         } else if config.allowAllLocalUsers,
                   caller.uid == getuid(),
                   (trimmedToken == nil || trimmedToken == "") {
             result.authMethod = .localUID
-            result.tokenName = nil
             result.grantedScopes = ["*"]
-            result.allowedPaths = nil
+            return (result, nil)
         } else {
             result.authMethod = .denied
+            return (result, "Caller is not authorized")
         }
-        return result
     }
 
     static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {

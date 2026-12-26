@@ -14,6 +14,12 @@ final class MCPServer {
         var endpoint: String
         var permissions: [String: String]
         var grantedScopes: [String]
+        var allowedApps: [String]?
+        var allowedPaths: [String]?
+        var requireApprovalScopes: [String]?
+        var tokenExpiresAt: String?
+        var tokenMaxUses: Int?
+        var tokenUsesCount: Int?
         var errorMessage: String?
     }
 
@@ -87,6 +93,12 @@ final class MCPServer {
                 endpoint: baseConfig.endpoint,
                 permissions: [:],
                 grantedScopes: [],
+                allowedApps: nil,
+                allowedPaths: nil,
+                requireApprovalScopes: nil,
+                tokenExpiresAt: nil,
+                tokenMaxUses: nil,
+                tokenUsesCount: nil,
                 errorMessage: "\(error)"
             )
             lastSnapshot = snap
@@ -115,6 +127,20 @@ final class MCPServer {
         let caller = status["caller"] as? [String: Any]
         let grantedScopes = (caller?["granted_scopes"] as? [String]) ?? []
 
+        func nonEmptyStrings(_ key: String) -> [String]? {
+            guard let arr = caller?[key] as? [String] else { return nil }
+            let cleaned = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            return cleaned.isEmpty ? nil : cleaned
+        }
+
+        let allowedApps = nonEmptyStrings("allowed_apps")
+        let allowedPaths = nonEmptyStrings("allowed_paths")
+        let requireApprovalScopes = nonEmptyStrings("require_approval_scopes")
+        let rawExpiry = (caller?["token_expires_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenExpiresAt = (rawExpiry?.isEmpty == false) ? rawExpiry : nil
+        let tokenMaxUses = (caller?["token_max_uses"] as? NSNumber)?.intValue
+        let tokenUsesCount = (caller?["token_uses_count"] as? NSNumber)?.intValue
+
         return CapabilitySnapshot(
             online: true,
             hostName: hostName,
@@ -122,6 +148,12 @@ final class MCPServer {
             endpoint: endpoint,
             permissions: permissions,
             grantedScopes: grantedScopes,
+            allowedApps: allowedApps,
+            allowedPaths: allowedPaths,
+            requireApprovalScopes: requireApprovalScopes,
+            tokenExpiresAt: tokenExpiresAt,
+            tokenMaxUses: tokenMaxUses,
+            tokenUsesCount: tokenUsesCount,
             errorMessage: nil
         )
     }
@@ -163,6 +195,8 @@ final class MCPServer {
             return scopeAllows(scopes, required: "automation")
         case "macgate_files_list", "macgate_files_read":
             return scopeAllows(scopes, required: "files:read")
+        case "macgate_pick_file":
+            return scopeAllows(scopes, required: "pick") || scopeAllows(scopes, required: "files:read")
         default:
             return false
         }
@@ -208,6 +242,9 @@ final class MCPServer {
         if scopeAllows(scopes, required: "files:read") {
             items.append(perms["full_disk_access"] == "granted" ? "files (with Full Disk Access)" : "files")
         }
+        if scopeAllows(scopes, required: "pick") || scopeAllows(scopes, required: "files:read") {
+            items.append("Powerbox file picker")
+        }
 
         return items.isEmpty ? "status only" : items.joined(separator: ", ")
     }
@@ -215,7 +252,31 @@ final class MCPServer {
     private static func buildInstructions(for snapshot: CapabilitySnapshot) -> String {
         if snapshot.online {
             let readyList = readyCapabilitiesList(for: snapshot)
-            return "MacGate is online on \(snapshot.hostName) via \(snapshot.transportLabel). Pre-authorised capabilities ready to call right now with zero macOS permission prompts (works from both Mac and Linux): \(readyList). Call macgate_* tools directly rather than assuming Linux or macOS TCC blocks access."
+            var parts: [String] = [
+                "MacGate is online on \(snapshot.hostName) via \(snapshot.transportLabel). Pre-authorised capabilities ready to call right now with zero macOS permission prompts (works from both Mac and Linux): \(readyList). Call macgate_* tools directly rather than assuming Linux or macOS TCC blocks access."
+            ]
+            if let apps = snapshot.allowedApps, !apps.isEmpty {
+                parts.append("Restricted to apps: \(apps.joined(separator: ", ")) (full-display screenshots are disabled; pass window_id for an allowed app).")
+            }
+            if let paths = snapshot.allowedPaths, !paths.isEmpty {
+                parts.append("File access restricted to paths: \(paths.joined(separator: ", ")).")
+            }
+            if let approvals = snapshot.requireApprovalScopes, !approvals.isEmpty {
+                parts.append("Interactive Touch ID approval required for scopes: \(approvals.joined(separator: ", ")).")
+            }
+            if snapshot.tokenMaxUses != nil || snapshot.tokenExpiresAt != nil {
+                var budget: [String] = []
+                if let maxUses = snapshot.tokenMaxUses {
+                    let used = snapshot.tokenUsesCount ?? 0
+                    let remaining = max(0, maxUses - used)
+                    budget.append("\(remaining)/\(maxUses) uses remaining")
+                }
+                if let expiresAt = snapshot.tokenExpiresAt {
+                    budget.append("expires at \(expiresAt)")
+                }
+                parts.append("Token limits: \(budget.joined(separator: ", ")).")
+            }
+            return parts.joined(separator: " ")
         }
         let errMsg = snapshot.errorMessage ?? "unreachable"
         return "MacGate is configured for \(snapshot.endpoint) but is currently unreachable (\(errMsg)). Call macgate_status to recheck connectivity."
@@ -244,6 +305,8 @@ final class MCPServer {
             var desc = (tool["description"] as? String) ?? ""
             if (name == "macgate_files_list" || name == "macgate_files_read") && fdaGranted {
                 desc += " Full Disk Access is granted."
+            } else if name == "macgate_screen_snap", let apps = snapshot.allowedApps, !apps.isEmpty {
+                desc += " Restricted to apps: \(apps.joined(separator: ", ")); pass window_id for an allowed app."
             } else if name == "macgate_audio_record" {
                 if micReady && !sysReady {
                     desc += " Currently ready source: mic."
@@ -369,6 +432,8 @@ final class MCPServer {
         } else if name == "macgate_automation_run" {
             let secs = (args["timeout_s"] as? NSNumber)?.doubleValue ?? 10.0
             timeout = max(30.0, secs + 10.0)
+        } else if name == "macgate_pick_file" {
+            timeout = max(baseConfig.timeoutSeconds, 120.0)
         } else {
             timeout = baseConfig.timeoutSeconds
         }
@@ -570,6 +635,14 @@ final class MCPServer {
                     meta["content"] = reply.binary.base64EncodedString()
                 }
                 return textContent(jsonText(meta))
+
+            case "macgate_pick_file":
+                var params: [String: Any] = [:]
+                if let prompt = args["prompt"] as? String, !prompt.isEmpty { params["prompt"] = prompt }
+                if let multi = args["allow_multiple"] { params["allow_multiple"] = multi }
+                if let dirs = args["can_choose_directories"] { params["can_choose_directories"] = dirs }
+                let reply = try client.request(op: "pick.file", params: params)
+                return textContent(jsonText(reply.result))
 
             default:
                 return textContent("Unknown tool: \(name)", isError: true)
@@ -788,6 +861,15 @@ final class MCPServer {
                     ],
                     required: ["path"]
                 )
+            ],
+            [
+                "name": "macgate_pick_file",
+                "description": "Show a native macOS Powerbox file/folder picker (NSOpenPanel) without requiring Full Disk Access. Returns chosen paths or cancelled=true.",
+                "inputSchema": schema(properties: [
+                    "prompt": ["type": "string", "description": "Optional prompt label shown in the picker button/title."],
+                    "allow_multiple": ["type": "boolean", "description": "Allow selecting multiple items (default false)."],
+                    "can_choose_directories": ["type": "boolean", "description": "Allow selecting directories (default false)."]
+                ])
             ]
         ]
     }
