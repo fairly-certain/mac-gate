@@ -513,17 +513,35 @@ private final class ResultBox: @unchecked Sendable {
 }
 
 private final class ClientConnection: @unchecked Sendable {
+    private static let maxPendingEvents = 8
+    private static let maxConsecutiveDrops = 120
+
     let id = UUID()
     let fd: Int32
 
     private let writeLock = NSLock()
     private let stateLock = NSLock()
+    private let eventLock = NSLock()
+    private let eventQueue: DispatchQueue
     private var stopping = false
     private var fdClosed = false
     private var activeStream: StreamAttachment?
+    private var eventPending: [Data] = []
+    private var consecutiveDrops = 0
+    private var drainScheduled = false
+    private var eventsDead = false
 
     init(fd: Int32) {
         self.fd = fd
+        var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &sndTimeout,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+        self.eventQueue = DispatchQueue(label: "com.macgate.socket.events.\(fd)", qos: .userInitiated)
     }
 
     var isStopping: Bool {
@@ -532,12 +550,23 @@ private final class ClientConnection: @unchecked Sendable {
         return stopping
     }
 
+    var isEventsDead: Bool {
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        return eventsDead
+    }
+
     func requestStop() {
         stateLock.lock()
         let alreadyStopping = stopping
         stopping = true
         let closed = fdClosed
         stateLock.unlock()
+
+        eventLock.lock()
+        eventsDead = true
+        eventPending.removeAll()
+        eventLock.unlock()
 
         if !alreadyStopping && !closed {
             _ = shutdown(fd, SHUT_RDWR)
@@ -576,6 +605,11 @@ private final class ClientConnection: @unchecked Sendable {
         }
         stopping = true
         stateLock.unlock()
+
+        eventLock.lock()
+        eventsDead = true
+        eventPending.removeAll()
+        eventLock.unlock()
 
         writeLock.lock()
         defer { writeLock.unlock() }
@@ -642,25 +676,108 @@ private final class ClientConnection: @unchecked Sendable {
             gate.discard()
             return false
         }
-        let pending = gate.openAndTakePending()
-        for eventLine in pending {
-            if !SocketServer.writeAllLocked(fd: fd, data: eventLine) {
-                return false
-            }
-        }
+        gate.arm()
         return true
     }
 
-    func writeEventLine(_ line: Data) -> Bool {
-        if isStopping {
+    func sendEvent(_ line: Data) -> Bool {
+        var shouldStop = false
+        let accepted = enqueueEventsLocked([line], shouldStop: &shouldStop)
+        if shouldStop {
+            requestStop()
+        }
+        return accepted
+    }
+
+    /// Enqueues a batch of pre-buffered events without calling `requestStop()` while the caller
+    /// holds its own lock; returns `true` if the caller must call `requestStop()` after unlocking.
+    fileprivate func enqueueEventsDeferredStop(_ lines: [Data]) -> Bool {
+        var shouldStop = false
+        _ = enqueueEventsLocked(lines, shouldStop: &shouldStop)
+        return shouldStop
+    }
+
+    private func enqueueEventsLocked(_ lines: [Data], shouldStop: inout Bool) -> Bool {
+        eventLock.lock()
+        if eventsDead {
+            eventLock.unlock()
             return false
         }
-        writeLock.lock()
-        defer { writeLock.unlock() }
         if isStopping {
+            eventsDead = true
+            eventPending.removeAll()
+            eventLock.unlock()
             return false
         }
-        return SocketServer.writeAllLocked(fd: fd, data: line)
+
+        for line in lines {
+            if eventPending.count >= Self.maxPendingEvents {
+                eventPending.removeFirst()
+                consecutiveDrops += 1
+                if consecutiveDrops >= Self.maxConsecutiveDrops {
+                    eventsDead = true
+                    eventPending.removeAll()
+                    eventLock.unlock()
+                    shouldStop = true
+                    return false
+                }
+            }
+            eventPending.append(line)
+        }
+
+        if !eventPending.isEmpty && !drainScheduled {
+            drainScheduled = true
+            eventQueue.async { [weak self] in
+                self?.drainEvents()
+            }
+        }
+        eventLock.unlock()
+        return true
+    }
+
+    private func drainEvents() {
+        while true {
+            eventLock.lock()
+            if eventsDead || eventPending.isEmpty {
+                drainScheduled = false
+                eventLock.unlock()
+                return
+            }
+            let line = eventPending.removeFirst()
+            eventLock.unlock()
+
+            if isStopping {
+                eventLock.lock()
+                eventsDead = true
+                eventPending.removeAll()
+                drainScheduled = false
+                eventLock.unlock()
+                return
+            }
+
+            writeLock.lock()
+            let ok: Bool
+            if isStopping {
+                ok = false
+            } else {
+                ok = SocketServer.writeAllLocked(fd: fd, data: line)
+            }
+            writeLock.unlock()
+
+            if !ok {
+                eventLock.lock()
+                eventsDead = true
+                eventPending.removeAll()
+                drainScheduled = false
+                eventLock.unlock()
+                requestStop()
+                return
+            }
+
+            eventLock.lock()
+            consecutiveDrops = 0
+            eventLock.unlock()
+        }
     }
 
     private func sendLocked(
@@ -719,6 +836,12 @@ private final class RequestEventGate: @unchecked Sendable {
         lock.lock()
         switch state {
         case .buffering:
+            if connection?.isEventsDead ?? true {
+                state = .discarded
+                pending.removeAll()
+                lock.unlock()
+                return false
+            }
             if pending.count >= Self.maxBufferedEvents {
                 pending.removeFirst()
             }
@@ -726,22 +849,38 @@ private final class RequestEventGate: @unchecked Sendable {
             lock.unlock()
             return true
         case .open:
+            let conn = connection
             lock.unlock()
-            return connection?.writeEventLine(line) ?? false
+            return conn?.sendEvent(line) ?? false
         case .discarded:
             lock.unlock()
             return false
         }
     }
 
-    func openAndTakePending() -> [Data] {
+    func arm() {
+        var shouldStop = false
+        var connToStop: ClientConnection?
+
         lock.lock()
-        defer { lock.unlock() }
-        guard state == .buffering else { return [] }
+        guard state == .buffering else {
+            lock.unlock()
+            return
+        }
         state = .open
         let items = pending
         pending.removeAll()
-        return items
+        if !items.isEmpty, let conn = connection {
+            shouldStop = conn.enqueueEventsDeferredStop(items)
+            if shouldStop {
+                connToStop = conn
+            }
+        }
+        lock.unlock()
+
+        if shouldStop {
+            connToStop?.requestStop()
+        }
     }
 
     func discard() {

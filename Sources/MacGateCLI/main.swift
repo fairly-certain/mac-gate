@@ -589,6 +589,9 @@ private func runCLI() throws -> Int32 {
                 }
                 i += 1
             }
+            let delayMs = (params["delay_ms"] as? Int) ?? 4
+            let needed = Double(text.count) * (Double(max(0, delayMs)) + 5.0) / 1000.0 + 15.0
+            client.setTimeout(seconds: max(config.timeoutSeconds, needed))
             let reply = try client.request(op: "ax.type", params: params)
             try printJSON(reply.result)
             return 0
@@ -1018,9 +1021,13 @@ private func runCLI() throws -> Int32 {
             throw GateError.usage("--open-fd requires a local Unix socket connection")
         }
         client.setTimeout(seconds: max(config.timeoutSeconds, 120.0))
-        let reply = try client.request(op: "pick.file", params: params, expectFD: openFD)
+        let reply = try client.request(op: "pick.file", params: params, expectFD: false)
         let cancelled = (reply.result["cancelled"] as? Bool) ?? false
-        if openFD, let fd = reply.fd, !cancelled {
+        let paths = (reply.result["paths"] as? [String]) ?? []
+        if openFD && !cancelled && paths.count == 1 {
+            guard let fd = reply.fd else {
+                throw GateError.protocolError("Server did not return a file descriptor for picked file")
+            }
             let data = try readAllFromFD(fd)
             if let outputPath {
                 let expanded = (outputPath as NSString).expandingTildeInPath
@@ -1046,7 +1053,6 @@ private func runCLI() throws -> Int32 {
         } else if cancelled {
             print("Cancelled.")
         } else {
-            let paths = (reply.result["paths"] as? [String]) ?? []
             for p in paths {
                 print(p)
             }
@@ -1100,6 +1106,10 @@ private func runCLI() throws -> Int32 {
                 throw GateError.usage("Unknown init argument: \(args[i])")
             }
             i += 1
+        }
+
+        if checkMode && (remoteName != nil || scopes != nil || ttlSeconds != nil || allowedApps != nil) {
+            throw GateError.usage("--check is read-only and cannot be combined with --remote-name, --scopes, --ttl, or --apps")
         }
 
         let statusReply: GateReply

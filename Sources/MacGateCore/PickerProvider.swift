@@ -3,21 +3,121 @@ import Darwin
 import Foundation
 
 public final class PickerProvider: @unchecked Sendable {
+    private static let defaultTimeoutSeconds: Double = 90.0
+    private static let minTimeoutSeconds: Double = 5.0
+    private static let maxTimeoutSeconds: Double = 300.0
+
+    private final class PanelBox: @unchecked Sendable {
+        @MainActor var panel: NSOpenPanel?
+
+        @MainActor init(_ panel: NSOpenPanel) {
+            self.panel = panel
+        }
+
+        @MainActor func cancel() {
+            panel?.cancel(nil)
+            panel = nil
+        }
+
+        @MainActor func clear() {
+            panel = nil
+        }
+    }
+
+    private final class PickerSession: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<[URL]?, Error>?
+        private var timer: DispatchSourceTimer?
+        private var settled = false
+        private var pendingResult: Result<[URL]?, Error>?
+
+        var isSettled: Bool {
+            lock.withLock { settled }
+        }
+
+        func attachContinuation(_ cont: CheckedContinuation<[URL]?, Error>) -> Bool {
+            let immediate: Result<[URL]?, Error>? = lock.withLock {
+                if let pendingResult {
+                    self.pendingResult = nil
+                    return pendingResult
+                }
+                if settled {
+                    return .failure(GateError(code: "cancelled", message: "File picker request cancelled"))
+                }
+                continuation = cont
+                return nil
+            }
+            if let immediate {
+                cont.resume(with: immediate)
+                return false
+            }
+            return true
+        }
+
+        func setTimer(_ source: DispatchSourceTimer) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if settled {
+                    return true
+                }
+                timer = source
+                return false
+            }
+            if shouldCancel {
+                source.cancel()
+            } else {
+                source.resume()
+            }
+        }
+
+        @discardableResult
+        func finish(with result: Result<[URL]?, Error>) -> Bool {
+            let (didWin, cont, timerToCancel) = lock.withLock {
+                () -> (Bool, CheckedContinuation<[URL]?, Error>?, DispatchSourceTimer?) in
+                if settled {
+                    return (false, nil, nil)
+                }
+                settled = true
+                let currentTimer = timer
+                timer = nil
+                let currentCont = continuation
+                continuation = nil
+                if currentCont == nil {
+                    pendingResult = result
+                }
+                return (true, currentCont, currentTimer)
+            }
+            timerToCancel?.cancel()
+            cont?.resume(with: result)
+            return didWin
+        }
+    }
+
+    private let timeoutQueue = DispatchQueue(label: "com.macgate.picker.timeout", qos: .userInitiated)
+
     public init() {}
 
     public func pickFile(
         prompt: String?,
         allowMultiple: Bool,
         canChooseDirectories: Bool,
-        openFD: Bool
+        openFD: Bool,
+        timeoutSeconds: Double = 90.0
     ) async throws -> (metadata: JSONValue, fd: Int32?) {
         let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPrompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt! : "Grant to MacGate"
 
-        guard let urls = await presentOpenPanel(
+        let effectiveTimeout: Double
+        if timeoutSeconds.isFinite && timeoutSeconds > 0 {
+            effectiveTimeout = min(max(timeoutSeconds, Self.minTimeoutSeconds), Self.maxTimeoutSeconds)
+        } else {
+            effectiveTimeout = Self.defaultTimeoutSeconds
+        }
+
+        guard let urls = try await presentOpenPanel(
             prompt: resolvedPrompt,
             allowMultiple: allowMultiple,
-            canChooseDirectories: canChooseDirectories
+            canChooseDirectories: canChooseDirectories,
+            timeoutSeconds: effectiveTimeout
         ) else {
             let metadata: JSONValue = .object([
                 "cancelled": .bool(true),
@@ -63,8 +163,13 @@ public final class PickerProvider: @unchecked Sendable {
     private func presentOpenPanel(
         prompt: String,
         allowMultiple: Bool,
-        canChooseDirectories: Bool
-    ) async -> [URL]? {
+        canChooseDirectories: Bool,
+        timeoutSeconds: Double
+    ) async throws -> [URL]? {
+        if Task.isCancelled {
+            throw GateError(code: "cancelled", message: "File picker request cancelled")
+        }
+
         NSApplication.shared.activate()
 
         let panel = NSOpenPanel()
@@ -74,12 +179,52 @@ public final class PickerProvider: @unchecked Sendable {
         panel.canChooseDirectories = canChooseDirectories
         panel.resolvesAliases = true
 
-        return await withCheckedContinuation { continuation in
-            panel.begin { response in
-                if response == .OK {
-                    continuation.resume(returning: panel.urls)
-                } else {
-                    continuation.resume(returning: nil)
+        let panelBox = PanelBox(panel)
+        let session = PickerSession()
+        let timeoutLabel = Int(timeoutSeconds.rounded())
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if !session.attachContinuation(continuation) {
+                    panelBox.clear()
+                    return
+                }
+
+                let timer = DispatchSource.makeTimerSource(queue: timeoutQueue)
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    let error = GateError(
+                        code: "timeout",
+                        message: "File picker timed out after \(timeoutLabel)s"
+                    )
+                    if session.finish(with: .failure(error)) {
+                        Task { @MainActor in
+                            panelBox.cancel()
+                        }
+                    }
+                }
+                session.setTimer(timer)
+
+                if session.isSettled {
+                    panelBox.clear()
+                    return
+                }
+
+                panel.begin { response in
+                    let result: Result<[URL]?, Error> = (response == .OK)
+                        ? .success(panel.urls)
+                        : .success(nil)
+                    Task { @MainActor in
+                        panelBox.clear()
+                    }
+                    session.finish(with: result)
+                }
+            }
+        } onCancel: {
+            let error = GateError(code: "cancelled", message: "File picker request cancelled")
+            if session.finish(with: .failure(error)) {
+                Task { @MainActor in
+                    panelBox.cancel()
                 }
             }
         }

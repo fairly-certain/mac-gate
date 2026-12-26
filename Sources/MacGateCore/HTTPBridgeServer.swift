@@ -4,7 +4,6 @@ import Foundation
 public final class HTTPBridgeServer: @unchecked Sendable {
     public let port: UInt16
 
-    private static let serviceVersion = "0.2.0"
     private static let maxHeaderBytes = 32 * 1024
     private static let maxBodyBytes = 1 * 1024 * 1024
     private static let readBufferSize = 8_192
@@ -238,7 +237,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             let payload = HTTPHealthResponse(
                 ok: true,
                 service: "mac-gate",
-                version: Self.serviceVersion,
+                version: MacGateBuildInfo.version,
                 hostName: tailscale.localHostName()
             )
             sendEncodableJSON(fd: connection.fd, status: 200, reason: "OK", payload: payload)

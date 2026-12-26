@@ -84,7 +84,11 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
 fi
 
 echo "==> Building MacGate release artifacts for v$VERSION"
-"$ROOT_DIR/scripts/build-app.sh"
+if [[ "$NOTARIZE" -eq 1 ]]; then
+    MACGATE_VERSION="$VERSION" MACGATE_TIMESTAMP=1 "$ROOT_DIR/scripts/build-app.sh"
+else
+    MACGATE_VERSION="$VERSION" "$ROOT_DIR/scripts/build-app.sh"
+fi
 
 APP_BUNDLE="$ROOT_DIR/build/MacGate.app"
 CLI_BIN="$ROOT_DIR/build/bin/macgate"
@@ -99,8 +103,9 @@ fi
 
 mkdir -p "$DIST_DIR"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/macgate-pkg.XXXXXX")"
+SUBMIT_ZIP=""
 cleanup() {
-    rm -rf "$STAGE_DIR"
+    rm -rf "$STAGE_DIR" "$SUBMIT_ZIP"
 }
 trap cleanup EXIT
 
@@ -109,15 +114,21 @@ cp "$CLI_BIN" "$STAGE_DIR/macgate"
 chmod +x "$STAGE_DIR/macgate"
 
 if [[ "$NOTARIZE" -eq 1 ]]; then
-    NOTARY_ZIP="$STAGE_DIR/MacGate-notary.zip"
-    echo "==> Creating archive for notarization"
-    ditto -c -k --keepParent "$STAGE_DIR/MacGate.app" "$NOTARY_ZIP"
+    SUBMIT_ZIP="${STAGE_DIR}.notary.zip"
+    echo "==> Creating submission archive containing MacGate.app and macgate"
+    ditto -c -k "$STAGE_DIR" "$SUBMIT_ZIP"
     echo "==> Submitting to notarytool (profile: $MACGATE_NOTARY_PROFILE)"
-    xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$MACGATE_NOTARY_PROFILE" --wait
+    NOTARY_OUT="$(xcrun notarytool submit "$SUBMIT_ZIP" --keychain-profile "$MACGATE_NOTARY_PROFILE" --wait 2>&1)"
+    printf '%s\n' "$NOTARY_OUT"
+    if ! printf '%s\n' "$NOTARY_OUT" | grep -qE 'status:[[:space:]]*Accepted'; then
+        echo "ERROR: Notarization was not accepted." >&2
+        exit 1
+    fi
     echo "==> Stapling notarization ticket to MacGate.app"
     xcrun stapler staple "$STAGE_DIR/MacGate.app"
     xcrun stapler validate "$STAGE_DIR/MacGate.app"
-    rm -f "$NOTARY_ZIP"
+    rm -f "$SUBMIT_ZIP"
+    SUBMIT_ZIP=""
 fi
 
 ARCHIVE_NAME="MacGate-${VERSION}-macos-arm64.zip"

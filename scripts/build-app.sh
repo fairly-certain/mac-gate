@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIGN_IDENTITY="${MACGATE_SIGN_IDENTITY:-}"
 ALLOW_ADHOC="${MACGATE_ALLOW_ADHOC:-0}"
 BUNDLE_ID_OVERRIDE="${MACGATE_BUNDLE_ID:-}"
+VERSION_OVERRIDE="${MACGATE_VERSION:-}"
+FORCE_TIMESTAMP="${MACGATE_TIMESTAMP:-0}"
 INSTALL_TO_APPS="${MACGATE_INSTALL:-0}"
 CLI_INSTALL_DIR="${MACGATE_CLI_DIR:-$HOME/.local/bin}"
 
@@ -86,11 +88,21 @@ if [[ -n "$BUNDLE_ID_OVERRIDE" ]]; then
     echo "==> Using overridden CFBundleIdentifier: $BUNDLE_ID_OVERRIDE"
 fi
 
-SIGN_ARGS=(--force --deep --entitlements "$ROOT_DIR/App/MacGate.entitlements" --timestamp=none --sign "$SIGN_IDENTITY")
-CLI_SIGN_ARGS=(--force --timestamp=none --sign "$SIGN_IDENTITY")
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION_OVERRIDE" "$CONTENTS_DIR/Info.plist"
+    echo "==> Using overridden CFBundleShortVersionString: $VERSION_OVERRIDE"
+fi
+
+TIMESTAMP_FLAG="--timestamp=none"
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* || "$FORCE_TIMESTAMP" == "1" ]]; then
+    TIMESTAMP_FLAG="--timestamp"
+fi
+
+SIGN_ARGS=(--force --deep --entitlements "$ROOT_DIR/App/MacGate.entitlements" "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY")
+CLI_SIGN_ARGS=(--force "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    SIGN_ARGS=(--force --deep --options runtime --entitlements "$ROOT_DIR/App/MacGate.entitlements" --timestamp=none --sign "$SIGN_IDENTITY")
-    CLI_SIGN_ARGS=(--force --options runtime --timestamp=none --sign "$SIGN_IDENTITY")
+    SIGN_ARGS=(--force --deep --options runtime --entitlements "$ROOT_DIR/App/MacGate.entitlements" "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY")
+    CLI_SIGN_ARGS=(--force --options runtime "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY")
 fi
 
 echo "==> Signing $APP_DIR with '$SIGN_IDENTITY'"

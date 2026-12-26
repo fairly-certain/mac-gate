@@ -392,6 +392,12 @@ public final class AccessibilityProvider: @unchecked Sendable {
         }
 
         let clampedDelayMs = max(0, min(100, delayMs))
+        guard text.count * clampedDelayMs <= 60_000 else {
+            throw GateError(
+                code: "invalid_params",
+                message: "Typing request exceeds 60s maximum duration (reduce text length or delay_ms)"
+            )
+        }
 
         for character in text {
             if character == "\n" || character == "\r" || character == "\r\n" {

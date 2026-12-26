@@ -11,6 +11,9 @@ public final class AuditLogger: @unchecked Sendable {
     private let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private var droppedCount: Int = 0
+    private var lastError: String?
+    private var needsLeadingNewline: Bool = false
 
     public init(path: String = MacGatePaths.auditLogPath, maxBytes: Int64 = 5 * 1024 * 1024) {
         self.path = path
@@ -29,12 +32,19 @@ public final class AuditLogger: @unchecked Sendable {
         try? PeerAuthenticator.ensurePrivateDirectory(at: parentURL)
     }
 
+    public func healthSnapshot() -> (droppedCount: Int, lastError: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (droppedCount: droppedCount, lastError: lastError)
+    }
+
     /// Appends a single redacted JSONL receipt line, rotating `audit.jsonl` to `audit.jsonl.1` when size reaches `maxBytes`.
     public func append(_ receipt: AuditReceipt) {
         lock.lock()
         defer { lock.unlock() }
 
         guard var line = try? encoder.encode(receipt) else {
+            recordFailure("encode failed")
             return
         }
         line.append(0x0A)
@@ -50,11 +60,14 @@ public final class AuditLogger: @unchecked Sendable {
             let rotatedPath = path + ".1"
             if rename(path, rotatedPath) == 0 {
                 _ = chmod(rotatedPath, 0o600)
+                needsLeadingNewline = false
             }
         }
 
         let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
+            let errMsg = String(cString: strerror(errno))
+            recordFailure("open failed: \(errMsg)")
             return
         }
         defer {
@@ -62,24 +75,47 @@ public final class AuditLogger: @unchecked Sendable {
         }
 
         var openStat = stat()
-        if fstat(fd, &openStat) == 0 && (openStat.st_mode & 0o777) != 0o600 {
-            _ = fchmod(fd, 0o600)
+        if fstat(fd, &openStat) == 0 {
+            if (openStat.st_mode & 0o777) != 0o600 {
+                _ = fchmod(fd, 0o600)
+            }
+            if needsLeadingNewline && openStat.st_size > 0 {
+                line.insert(0x0A, at: 0)
+            }
         }
 
-        line.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var written = 0
-            while written < rawBuf.count {
-                let n = write(fd, base.advanced(by: written), rawBuf.count - written)
+        var writeErrno: Int32 = 0
+        let written = line.withUnsafeBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return 0 }
+            var total = 0
+            while total < rawBuf.count {
+                let n = write(fd, base.advanced(by: total), rawBuf.count - total)
                 if n > 0 {
-                    written += n
+                    total += n
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
+                    writeErrno = errno
                     break
                 }
             }
+            return total
         }
+
+        if written < line.count {
+            needsLeadingNewline = (written > 0)
+            let errMsg = writeErrno != 0 ? String(cString: strerror(writeErrno)) : "short write"
+            recordFailure("write failed (\(written)/\(line.count) bytes): \(errMsg)")
+        } else {
+            needsLeadingNewline = false
+            lastError = nil
+        }
+    }
+
+    private func recordFailure(_ message: String) {
+        droppedCount += 1
+        lastError = message
+        fputs("[mac-gate] audit log \(message)\n", stderr)
     }
 
     /// Returns up to `limit` (clamped to `1...500`) valid receipts from the tail of `audit.jsonl`, newest first.

@@ -192,6 +192,9 @@ final class MCPServer {
         case "macgate_ax_click", "macgate_ax_type", "macgate_ax_hotkey", "macgate_ax_action":
             return scopeAllows(scopes, required: "ax:write") && hasPerm("accessibility")
         case "macgate_automation_run":
+            if let apps = snapshot.allowedApps, !apps.isEmpty {
+                return false
+            }
             return scopeAllows(scopes, required: "automation")
         case "macgate_files_list", "macgate_files_read":
             return scopeAllows(scopes, required: "files:read")
@@ -236,7 +239,7 @@ final class MCPServer {
             items.append("accessibility control")
         }
 
-        if scopeAllows(scopes, required: "automation") {
+        if scopeAllows(scopes, required: "automation") && (snapshot.allowedApps?.isEmpty ?? true) {
             items.append("AppleScript automation")
         }
         if scopeAllows(scopes, required: "files:read") {
@@ -424,18 +427,72 @@ final class MCPServer {
         ]
     }
 
+    private enum ToolArgError: Error, CustomStringConvertible {
+        case invalidNumber(key: String, reason: String)
+
+        var description: String {
+            switch self {
+            case .invalidNumber(let key, let reason):
+                return "Invalid parameter '\(key)': \(reason)"
+            }
+        }
+    }
+
+    private static func optDouble(_ args: [String: Any], key: String, default defaultValue: Double) throws -> Double {
+        guard let raw = args[key], !(raw is NSNull) else {
+            return defaultValue
+        }
+        guard let num = raw as? NSNumber else {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected a number")
+        }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected a number, got boolean")
+        }
+        let val = num.doubleValue
+        guard val.isFinite else {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected a finite number")
+        }
+        return val
+    }
+
+    private static func optInt(_ args: [String: Any], key: String, default defaultValue: Int) throws -> Int {
+        guard let raw = args[key], !(raw is NSNull) else {
+            return defaultValue
+        }
+        guard let num = raw as? NSNumber else {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected an integer")
+        }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected an integer, got boolean")
+        }
+        let val = num.doubleValue
+        guard val.isFinite, val.rounded() == val, val >= Double(Int.min), val <= Double(Int.max) else {
+            throw ToolArgError.invalidNumber(key: key, reason: "expected an integer")
+        }
+        return num.intValue
+    }
+
     private func callTool(name: String, args: [String: Any]) -> [String: Any] {
         let timeout: Double
-        if name == "macgate_audio_record" {
-            let secs = (args["seconds"] as? NSNumber)?.doubleValue ?? 3.0
-            timeout = max(30.0, secs + 15.0)
-        } else if name == "macgate_automation_run" {
-            let secs = (args["timeout_s"] as? NSNumber)?.doubleValue ?? 10.0
-            timeout = max(30.0, secs + 10.0)
-        } else if name == "macgate_pick_file" {
-            timeout = max(baseConfig.timeoutSeconds, 120.0)
-        } else {
-            timeout = baseConfig.timeoutSeconds
+        do {
+            if name == "macgate_audio_record" {
+                let secs = try Self.optDouble(args, key: "seconds", default: 3.0)
+                timeout = max(30.0, secs + 15.0)
+            } else if name == "macgate_automation_run" {
+                let secs = try Self.optDouble(args, key: "timeout_s", default: 10.0)
+                timeout = max(30.0, secs + 10.0)
+            } else if name == "macgate_ax_type" {
+                let text = (args["text"] as? String) ?? ""
+                let delayMs = max(0, try Self.optInt(args, key: "delay_ms", default: 4))
+                timeout = max(30.0, Double(text.count) * (Double(delayMs) + 5.0) / 1000.0 + 15.0)
+            } else if name == "macgate_pick_file" {
+                timeout = max(baseConfig.timeoutSeconds, 120.0)
+            } else {
+                timeout = baseConfig.timeoutSeconds
+            }
+        } catch {
+            fputs("[macgate mcp] tool \(name) invalid argument: \(error)\n", stderr)
+            return textContent("\(error)", isError: true)
         }
 
         let client = makeClient(timeoutSeconds: timeout)
@@ -538,8 +595,8 @@ final class MCPServer {
             case "macgate_audio_record":
                 var params: [String: Any] = [:]
                 if let src = args["source"] as? String, !src.isEmpty { params["source"] = src }
-                if let secs = args["seconds"] { params["seconds"] = secs }
-                if let sr = args["sample_rate"] { params["sample_rate"] = sr }
+                if let secs = args["seconds"], !(secs is NSNull) { params["seconds"] = secs }
+                if let sr = args["sample_rate"], !(sr is NSNull) { params["sample_rate"] = sr }
                 let reply = try client.request(op: "audio.record", params: params)
 
                 let destPath: String
@@ -580,8 +637,8 @@ final class MCPServer {
 
             case "macgate_ax_type":
                 var params: [String: Any] = [:]
-                if let t = args["text"] { params["text"] = t }
-                if let d = args["delay_ms"] { params["delay_ms"] = d }
+                if let t = args["text"], !(t is NSNull) { params["text"] = t }
+                if let d = args["delay_ms"], !(d is NSNull) { params["delay_ms"] = d }
                 let reply = try client.request(op: "ax.type", params: params)
                 return textContent(jsonText(reply.result))
 
@@ -604,9 +661,9 @@ final class MCPServer {
 
             case "macgate_automation_run":
                 var params: [String: Any] = [:]
-                if let s = args["script"] { params["script"] = s }
-                if let app = args["target_app"] { params["target_app"] = app }
-                if let t = args["timeout_s"] { params["timeout_s"] = t }
+                if let s = args["script"], !(s is NSNull) { params["script"] = s }
+                if let app = args["target_app"], !(app is NSNull) { params["target_app"] = app }
+                if let t = args["timeout_s"], !(t is NSNull) { params["timeout_s"] = t }
                 let reply = try client.request(op: "automation.run", params: params)
                 return textContent(jsonText(reply.result))
 

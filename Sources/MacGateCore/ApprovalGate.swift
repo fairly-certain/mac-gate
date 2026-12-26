@@ -38,37 +38,98 @@ public final class ApprovalGate: @unchecked Sendable {
     private final class OnceContinuation: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Void, Error>?
+        private var settled = false
+        private var pendingResult: Result<Void, Error>?
 
-        init(_ continuation: CheckedContinuation<Void, Error>) {
+        init(_ continuation: CheckedContinuation<Void, Error>? = nil) {
             self.continuation = continuation
+        }
+
+        var isSettled: Bool {
+            lock.withLock { settled }
+        }
+
+        func attach(_ cont: CheckedContinuation<Void, Error>) -> Bool {
+            let immediate: Result<Void, Error>? = lock.withLock {
+                if let pendingResult {
+                    self.pendingResult = nil
+                    return pendingResult
+                }
+                if settled {
+                    return .failure(GateError(code: "approval_denied", message: "Approval request cancelled"))
+                }
+                continuation = cont
+                return nil
+            }
+            if let immediate {
+                cont.resume(with: immediate)
+                return false
+            }
+            return true
         }
 
         @discardableResult
         func resume(returning: Void = ()) -> Bool {
-            let cont = take()
-            cont?.resume(returning: returning)
-            return cont != nil
+            resume(with: .success(returning))
         }
 
         @discardableResult
         func resume(throwing error: Error) -> Bool {
-            let cont = take()
-            cont?.resume(throwing: error)
-            return cont != nil
+            resume(with: .failure(error))
         }
 
-        private func take() -> CheckedContinuation<Void, Error>? {
-            lock.withLock {
+        private func resume(with result: Result<Void, Error>) -> Bool {
+            let (didWin, cont) = lock.withLock { () -> (Bool, CheckedContinuation<Void, Error>?) in
+                if settled {
+                    return (false, nil)
+                }
+                settled = true
                 let current = continuation
                 continuation = nil
-                return current
+                if current == nil {
+                    pendingResult = result
+                }
+                return (true, current)
             }
+            cont?.resume(with: result)
+            return didWin
+        }
+    }
+
+    private final class WaiterEntry: @unchecked Sendable {
+        let id = UUID()
+        let once = OnceContinuation()
+        private let timerLock = NSLock()
+        private var timer: TimeoutTimer?
+        private var timerCancelled = false
+
+        func setTimer(_ newTimer: TimeoutTimer) {
+            let shouldCancel = timerLock.withLock { () -> Bool in
+                if timerCancelled {
+                    return true
+                }
+                timer = newTimer
+                return false
+            }
+            if shouldCancel {
+                newTimer.cancel()
+            }
+        }
+
+        func cancelTimer() {
+            let current = timerLock.withLock { () -> TimeoutTimer? in
+                timerCancelled = true
+                let t = timer
+                timer = nil
+                return t
+            }
+            current?.cancel()
         }
     }
 
     private let queueLock = NSLock()
     private var isPrompting = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [WaiterEntry] = []
     private let timeoutQueue = DispatchQueue(label: "com.macgate.approval.timeout", qos: .userInitiated)
 
     public init() {}
@@ -79,12 +140,18 @@ public final class ApprovalGate: @unchecked Sendable {
         targetSummary: String?,
         timeoutSeconds: Double = 30.0
     ) async throws {
-        await acquireTurn()
-        defer { releaseTurn() }
-
         let effectiveTimeout = (timeoutSeconds.isFinite && timeoutSeconds > 0)
             ? timeoutSeconds
             : 30.0
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
+
+        try await acquireTurn(deadline: deadline)
+        defer { releaseTurn() }
+
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0.05 else {
+            throw GateError(code: "approval_denied", message: "Approval timed out")
+        }
 
         let trimmedTarget = targetSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reason: String
@@ -104,7 +171,7 @@ public final class ApprovalGate: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let once = OnceContinuation(continuation)
 
-            let timeoutTimer = TimeoutTimer(queue: timeoutQueue, timeoutSeconds: effectiveTimeout) {
+            let timeoutTimer = TimeoutTimer(queue: timeoutQueue, timeoutSeconds: remaining) {
                 if once.resume(
                     throwing: GateError(
                         code: "approval_denied",
@@ -127,30 +194,94 @@ public final class ApprovalGate: @unchecked Sendable {
         }
     }
 
-    private func acquireTurn() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let granted = queueLock.withLock { () -> Bool in
-                if !isPrompting {
-                    isPrompting = true
-                    return true
+    private func acquireTurn(deadline: Date) async throws {
+        if Task.isCancelled {
+            throw GateError(code: "approval_denied", message: "Approval request cancelled")
+        }
+
+        let waiter = WaiterEntry()
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard waiter.once.attach(continuation) else {
+                    return
                 }
-                waiters.append(continuation)
-                return false
+
+                enum EnqueueState {
+                    case granted
+                    case queued
+                    case alreadySettled
+                }
+
+                let state = queueLock.withLock { () -> EnqueueState in
+                    if waiter.once.isSettled {
+                        return .alreadySettled
+                    }
+                    if !isPrompting {
+                        isPrompting = true
+                        return .granted
+                    }
+                    waiters.append(waiter)
+                    return .queued
+                }
+
+                switch state {
+                case .granted:
+                    if !waiter.once.resume(returning: ()) {
+                        // Cancelled in the narrow window after claiming isPrompting.
+                        releaseTurn()
+                    }
+                case .alreadySettled:
+                    return
+                case .queued:
+                    let waitTimeout = max(0.05, deadline.timeIntervalSinceNow)
+                    let timer = TimeoutTimer(queue: timeoutQueue, timeoutSeconds: waitTimeout) { [weak self] in
+                        self?.removeWaiter(id: waiter.id)
+                        waiter.cancelTimer()
+                        waiter.once.resume(
+                            throwing: GateError(
+                                code: "approval_denied",
+                                message: "Approval timed out while waiting in queue"
+                            )
+                        )
+                    }
+                    waiter.setTimer(timer)
+                }
             }
-            if granted {
-                continuation.resume()
-            }
+        } onCancel: { [weak self] in
+            self?.removeWaiter(id: waiter.id)
+            waiter.cancelTimer()
+            waiter.once.resume(
+                throwing: GateError(
+                    code: "approval_denied",
+                    message: "Approval request cancelled"
+                )
+            )
+        }
+    }
+
+    private func removeWaiter(id: UUID) {
+        queueLock.withLock {
+            waiters.removeAll { $0.id == id }
         }
     }
 
     private func releaseTurn() {
-        let next = queueLock.withLock { () -> CheckedContinuation<Void, Never>? in
-            if !waiters.isEmpty {
-                return waiters.removeFirst()
+        while true {
+            let next = queueLock.withLock { () -> WaiterEntry? in
+                if !waiters.isEmpty {
+                    return waiters.removeFirst()
+                }
+                isPrompting = false
+                return nil
             }
-            isPrompting = false
-            return nil
+            guard let next else {
+                return
+            }
+            next.cancelTimer()
+            if next.once.resume(returning: ()) {
+                return
+            }
         }
-        next?.resume()
     }
 }

@@ -42,8 +42,6 @@ private struct HTTPBridgeState: Sendable {
 }
 
 private final class GateRouterCore: Sendable {
-    private static let version = "0.2.0"
-
     let authenticator: PeerAuthenticator
     let cameraProvider: CameraProvider
     let audioProvider: AudioProvider
@@ -203,7 +201,7 @@ private final class GateRouterCore: Sendable {
             throw err
         }
 
-        if shouldConsume && effectiveCaller.tokenName != nil {
+        if shouldConsume, effectiveCaller.tokenMaxUses != nil {
             onTokensChange()
         }
 
@@ -307,8 +305,9 @@ private final class GateRouterCore: Sendable {
         case "status":
             let permissions = snapshotPermissions()
             let bridgeState = httpBridgeStateLock.withLock { $0 }
+            let auditHealth = auditLogger.healthSnapshot()
             return RouteResult(result: .object([
-                "version": .string(Self.version),
+                "version": .string(MacGateBuildInfo.version),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
                 "host_name": .string(tailscaleHelper.localHostName()),
                 "paused": .bool(isPaused),
@@ -317,6 +316,11 @@ private final class GateRouterCore: Sendable {
                     "enabled": .bool(bridgeState.enabled),
                     "port": .int(Int64(bridgeState.port)),
                     "tailscale_url": bridgeState.tailscaleURL.map(JSONValue.string) ?? .null
+                ]),
+                "audit": .object([
+                    "path": .string(auditLogger.path),
+                    "dropped_count": .int(Int64(auditHealth.droppedCount)),
+                    "last_error": auditHealth.lastError.map(JSONValue.string) ?? .null
                 ]),
                 "active_streams": .object([
                     "camera": .int(Int64(cameraProvider.activeStreamCount)),
@@ -609,24 +613,16 @@ private final class GateRouterCore: Sendable {
             return RouteResult(result: res)
 
         case "automation.run":
+            if caller.allowedApps != nil {
+                throw GateError(
+                    code: "scope_denied",
+                    message: "automation.run is blocked on tokens with allowed_apps because AppleScript can invoke shell commands or other applications"
+                )
+            }
             guard let script = params["script"]?.stringValue else {
                 throw GateError(code: "invalid_params", message: "Missing required param 'script'")
             }
             let targetApp = params["target_app"]?.stringValue
-            if let allowedApps = caller.allowedApps {
-                guard let tApp = targetApp,
-                      !tApp.isEmpty,
-                      ScopePolicy.allowsApp(
-                          allowedApps: allowedApps,
-                          appName: tApp,
-                          bundleID: tApp
-                      ) else {
-                    throw GateError(
-                        code: "scope_denied",
-                        message: "automation.run requires target_app matching this token's allowed_apps"
-                    )
-                }
-            }
             let timeoutS = params["timeout_s"]?.doubleValue ?? 10.0
             let res = try await automationProvider.runAppleScript(
                 script: script,
@@ -690,11 +686,13 @@ private final class GateRouterCore: Sendable {
             let allowMultiple = params["allow_multiple"]?.boolValue ?? false
             let canChooseDirectories = params["can_choose_directories"]?.boolValue ?? false
             let openFD = params["open_fd"]?.boolValue ?? false
+            let timeoutS = params["timeout_s"]?.doubleValue ?? 90.0
             let res = try await pickerProvider.pickFile(
                 prompt: prompt,
                 allowMultiple: allowMultiple,
                 canChooseDirectories: canChooseDirectories,
-                openFD: openFD
+                openFD: openFD,
+                timeoutSeconds: timeoutS
             )
             return RouteResult(
                 result: res.metadata,

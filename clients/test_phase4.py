@@ -49,7 +49,7 @@ def _expect_rpc_error(client: MacGateClient, op: str, params: dict[str, Any] | N
     raise AssertionError(f"{label}: expected RPC error {expected_code!r}, but call succeeded")
 
 
-def _mcp_init_instructions(cmd: list[str], env: dict[str, str], label: str) -> str:
+def _mcp_exchange(cmd: list[str], env: dict[str, str], requests: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -58,34 +58,41 @@ def _mcp_init_instructions(cmd: list[str], env: dict[str, str], label: str) -> s
         text=True,
         env=env,
     )
+    responses: list[dict[str, Any]] = []
     try:
         assert proc.stdin is not None and proc.stdout is not None
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "test_phase4", "version": "1.0"},
-            },
-        }
-        proc.stdin.write(json.dumps(init_req) + "\n")
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        _assert(bool(line), f"{label}: MCP closed stdout before initialize response")
-        msg = json.loads(line)
-        _assert("error" not in msg, f"{label}: MCP initialize error: {msg!r}")
-        instructions = str((msg.get("result") or {}).get("instructions") or "")
+        for req in requests:
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            _assert(bool(line), f"{label}: MCP closed stdout before response to id={req.get('id')}")
+            msg = json.loads(line)
+            responses.append(msg)
         proc.stdin.close()
         rc = proc.wait(timeout=15)
         stderr = proc.stderr.read() if proc.stderr else ""
         _assert(rc == 0, f"{label}: MCP exited {rc}: {stderr}")
-        return instructions
+        return responses
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def _mcp_init_instructions(cmd: list[str], env: dict[str, str], label: str) -> str:
+    init_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test_phase4", "version": "1.0"},
+        },
+    }
+    msg = _mcp_exchange(cmd, env, [init_req], label)[0]
+    _assert("error" not in msg, f"{label}: MCP initialize error: {msg!r}")
+    return str((msg.get("result") or {}).get("instructions") or "")
 
 
 def main() -> int:
@@ -258,6 +265,96 @@ def main() -> int:
             )
             print("  Swift & Python dynamic MCP allowed_apps instructions ok")
 
+            # Regression #1: allowed_apps token (even including "Finder") must deny
+            # automation.run and hide macgate_automation_run from tools/list.
+            auto_app_tok, _ = mint_token(
+                admin,
+                "phase4-apps-automation",
+                scopes=["ax:read", "automation"],
+                allowed_apps=["Finder"],
+            )
+            with MacGateClient(socket_path=args.socket, token=auto_app_tok) as c:
+                _expect_rpc_error(
+                    c,
+                    "automation.run",
+                    {"script": 'return "hi"', "target_app": "Finder"},
+                    "scope_denied",
+                    "allowed_apps=['Finder'] automation.run target_app=Finder must be denied",
+                )
+            auto_mcp_env = dict(os.environ)
+            auto_mcp_env["MAC_GATE_TOKEN"] = auto_app_tok
+            list_reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test_phase4", "version": "1.0"},
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            ]
+            for label, mcp_cmd in (("swift", swift_mcp_cmd), ("python", py_mcp_cmd)):
+                resps = _mcp_exchange(mcp_cmd, auto_mcp_env, list_reqs, f"{label} allowed_apps tools/list")
+                _assert("error" not in resps[1], f"{label} tools/list error: {resps[1]!r}")
+                tool_names = [t.get("name") for t in ((resps[1].get("result") or {}).get("tools") or [])]
+                _assert(
+                    "macgate_automation_run" not in tool_names,
+                    f"{label} MCP must not advertise macgate_automation_run on allowed_apps token: {tool_names!r}",
+                )
+            print("  allowed_apps automation.run denied and hidden in Swift & Python tools/list ok")
+
+            # Regression #2: Python MCP survives JSON null and invalid numeric tool args.
+            null_arg_reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test_phase4", "version": "1.0"},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "macgate_audio_record", "arguments": {"source": "system", "seconds": None}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "macgate_automation_run", "arguments": {"script": "return 1", "timeout_s": None}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "macgate_audio_record", "arguments": {"source": "system", "seconds": "bad"}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "macgate_audio_record", "arguments": {"source": "system", "seconds": True}},
+                },
+                {"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {}},
+            ]
+            null_resps = _mcp_exchange(py_mcp_cmd, mcp_env, null_arg_reqs, "python mcp null/bad args")
+            bad_res = null_resps[3].get("result") or {}
+            _assert(bad_res.get("isError") is True, f"Expected isError=true for seconds='bad', got {bad_res!r}")
+            bool_res = null_resps[4].get("result") or {}
+            _assert(bool_res.get("isError") is True, f"Expected isError=true for seconds=true, got {bool_res!r}")
+            _assert(
+                null_resps[5].get("id") == 6 and "error" not in null_resps[5],
+                f"Python MCP failed ping after null/bad args: {null_resps[5]!r}",
+            )
+            print("  Python MCP survived null/invalid/bool numeric args and answered ping ok")
+
             # --------------------------------------------------------------
             # Test 4: Durable redacted audit receipts
             # --------------------------------------------------------------
@@ -298,6 +395,29 @@ def main() -> int:
         p_init = subprocess.run(init_cmd, capture_output=True, text=True, timeout=15, check=False)
         _assert(p_init.returncode == 0, f"macgate init --check exited {p_init.returncode}: {p_init.stderr}\n{p_init.stdout}")
         print("  macgate init --check exited 0 ok")
+
+        # Regression #3: init --check must reject write flags and leave tokens untouched.
+        init_bad_cmd = [str(mac_bin)]
+        if args.socket:
+            init_bad_cmd.extend(["--socket", args.socket])
+        init_bad_cmd.extend(["init", "--check", "--remote-name", "should-not-exist"])
+        p_init_bad = subprocess.run(init_bad_cmd, capture_output=True, text=True, timeout=15, check=False)
+        _assert(
+            p_init_bad.returncode != 0,
+            f"macgate init --check --remote-name should have failed, got exit 0: {p_init_bad.stdout}",
+        )
+        with MacGateClient(socket_path=args.socket) as check_admin:
+            env_toks, _, _ = check_admin.request("tokens.list")
+            tok_names = {
+                str(t.get("name") or "")
+                for t in ((env_toks.get("result") or {}).get("tokens") or [])
+                if isinstance(t, dict)
+            }
+            _assert(
+                "should-not-exist" not in tok_names,
+                "macgate init --check --remote-name unexpectedly created token 'should-not-exist'",
+            )
+        print("  macgate init --check --remote-name rejected without creating token ok")
 
         sbx_env = dict(os.environ)
         sbx_env["MACGATE_BIN"] = str(mac_bin)

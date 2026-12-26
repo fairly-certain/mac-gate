@@ -11,6 +11,7 @@ import base64
 import concurrent.futures
 import dataclasses
 import json
+import math
 import os
 import socket
 import ssl
@@ -31,7 +32,7 @@ CLIENT_CONFIG_PATH = Path.home() / ".config" / "mac-gate" / "client.json"
 DEFAULT_APP_SUPPORT = Path.home() / "Library" / "Application Support" / "mac-gate"
 LOCAL_SOCKET_PATH = DEFAULT_APP_SUPPORT / "gate.sock"
 LOCAL_TOKEN_PATH = DEFAULT_APP_SUPPORT / "token"
-VERSION = "0.3.0"
+VERSION = "0.2.0"
 
 FULL_PARENT_SCOPES = frozenset({"camera", "screen", "audio", "ax"})
 
@@ -580,6 +581,18 @@ def _as_dict(raw: Any) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _opt_float(args: dict[str, Any], key: str, default: float) -> float:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Invalid parameter '{key}': expected a number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid parameter '{key}': expected a finite number, got {raw!r}")
+    return val
+
+
 def _discover_all_nodes(timeout: float = HEALTH_PROBE_TIMEOUT_S) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     seen_targets: set[str] = set()
@@ -929,7 +942,9 @@ class DynamicMCPServer:
         has_sys_audio = _scope_allows(scopes, "audio:system") and _perm_granted(perms, "screen_recording")
         has_ax_read = _scope_allows(scopes, "ax:read") and _perm_granted(perms, "accessibility")
         has_ax_write = _scope_allows(scopes, "ax:write") and _perm_granted(perms, "accessibility")
-        has_automation = _scope_allows(scopes, "automation")
+        raw_apps = caller.get("allowed_apps")
+        has_allowed_apps = isinstance(raw_apps, list) and any(str(a).strip() for a in raw_apps)
+        has_automation = _scope_allows(scopes, "automation") and not has_allowed_apps
         has_files = _scope_allows(scopes, "files:read")
         has_pick = _scope_allows(scopes, "pick") or _scope_allows(scopes, "files:read")
 
@@ -1108,17 +1123,22 @@ class DynamicMCPServer:
         }
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        timeout = 30.0
-        if name == "macgate_audio_record":
-            secs = float(args.get("seconds", 3.0))
-            timeout = max(30.0, secs + 15.0)
-        elif name == "macgate_automation_run":
-            secs = float(args.get("timeout_s", 10.0))
-            timeout = max(30.0, secs + 10.0)
-        elif name == "macgate_pick_file":
-            timeout = 120.0
-
         try:
+            timeout = 30.0
+            if name == "macgate_audio_record":
+                secs = _opt_float(args, "seconds", 3.0)
+                timeout = max(30.0, secs + 15.0)
+            elif name == "macgate_automation_run":
+                secs = _opt_float(args, "timeout_s", 10.0)
+                timeout = max(30.0, secs + 10.0)
+            elif name == "macgate_ax_type":
+                raw_text = args.get("text")
+                text_len = len(raw_text) if isinstance(raw_text, str) else 0
+                delay_ms = max(0.0, _opt_float(args, "delay_ms", 4.0))
+                timeout = max(30.0, text_len * (delay_ms + 5.0) / 1000.0 + 15.0)
+            elif name == "macgate_pick_file":
+                timeout = 120.0
+
             if name == "macgate_status":
                 raw, _ = self.client.request("status", timeout=timeout)
                 return self._text_result(self._json_text(raw))
@@ -1311,6 +1331,9 @@ class DynamicMCPServer:
                 return self._text_result(self._json_text(raw))
 
             return self._text_result(f"Unknown tool: {name}", is_error=True)
+        except ValueError as exc:
+            print(f"[macgate mcp] tool {name} invalid argument: {exc}", file=sys.stderr)
+            return self._text_result(str(exc), is_error=True)
         except Exception as exc:
             print(f"[macgate mcp] tool {name} failed: {exc}", file=sys.stderr)
             return self._text_result(f"Error: {exc}", is_error=True)
@@ -1341,54 +1364,59 @@ class DynamicMCPServer:
             return
 
         req_id = msg.get("id")
-        method = msg.get("method")
-        if not isinstance(method, str) or not method:
-            if req_id is not None:
-                self._write_error(req_id, -32600, "Invalid Request: missing method")
-            return
-
-        # Notifications carry no id and expect no response.
-        if req_id is None:
-            return
-
-        params = msg.get("params")
-        if not isinstance(params, dict):
-            params = {}
-
-        if method == "initialize":
-            client_version = str(params.get("protocolVersion") or "2024-11-05")
-            st = self._refresh_status()
-            self._write_result(
-                req_id,
-                {
-                    "protocolVersion": client_version,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "macgate", "version": VERSION},
-                    "instructions": self._build_instructions(st),
-                },
-            )
-            return
-
-        if method == "ping":
-            self._write_result(req_id, {})
-            return
-
-        if method == "tools/list":
-            self._write_result(req_id, {"tools": self._filtered_tools()})
-            return
-
-        if method == "tools/call":
-            name = str(params.get("name") or "").strip()
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = {}
-            if not name:
-                self._write_error(req_id, -32602, "Missing tool name")
+        try:
+            method = msg.get("method")
+            if not isinstance(method, str) or not method:
+                if req_id is not None:
+                    self._write_error(req_id, -32600, "Invalid Request: missing method")
                 return
-            self._write_result(req_id, self._call_tool(name, arguments))
-            return
 
-        self._write_error(req_id, -32601, f"Method not found: {method}")
+            # Notifications carry no id and expect no response.
+            if req_id is None:
+                return
+
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                params = {}
+
+            if method == "initialize":
+                client_version = str(params.get("protocolVersion") or "2024-11-05")
+                st = self._refresh_status()
+                self._write_result(
+                    req_id,
+                    {
+                        "protocolVersion": client_version,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "macgate", "version": VERSION},
+                        "instructions": self._build_instructions(st),
+                    },
+                )
+                return
+
+            if method == "ping":
+                self._write_result(req_id, {})
+                return
+
+            if method == "tools/list":
+                self._write_result(req_id, {"tools": self._filtered_tools()})
+                return
+
+            if method == "tools/call":
+                name = str(params.get("name") or "").strip()
+                arguments = params.get("arguments")
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                if not name:
+                    self._write_error(req_id, -32602, "Missing tool name")
+                    return
+                self._write_result(req_id, self._call_tool(name, arguments))
+                return
+
+            self._write_error(req_id, -32601, f"Method not found: {method}")
+        except Exception as exc:
+            print(f"[macgate mcp] internal error handling request: {exc}", file=sys.stderr)
+            if req_id is not None:
+                self._write_error(req_id, -32603, f"Internal error: {exc}")
 
     def run(self) -> int:
         while True:
@@ -1398,7 +1426,10 @@ class DynamicMCPServer:
             stripped = line.strip()
             if not stripped:
                 continue
-            self._handle_line(stripped)
+            try:
+                self._handle_line(stripped)
+            except Exception as exc:
+                print(f"[macgate mcp] unhandled error in server loop: {exc}", file=sys.stderr)
         return 0
 
 

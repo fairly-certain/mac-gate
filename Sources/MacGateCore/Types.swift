@@ -34,6 +34,16 @@ public enum MacGatePaths {
     }
 }
 
+public enum MacGateBuildInfo {
+    public static var version: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return v
+        }
+        return "0.2.0"
+    }
+}
+
 public enum AuthMethod: String, Codable, Sendable {
     case teamID = "team_id"
     case token = "token"

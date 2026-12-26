@@ -22,6 +22,7 @@ public final class AutomationProvider: @unchecked Sendable {
         }
 
         let clampedTimeout = max(Self.minTimeoutSeconds, min(Self.maxTimeoutSeconds, timeoutSeconds))
+        let deadline = Date().addingTimeInterval(clampedTimeout)
         let trimmedTarget = targetApp?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
 
@@ -45,6 +46,16 @@ public final class AutomationProvider: @unchecked Sendable {
             )
 
             executionQueue.async {
+                if gate.isSettled || Date() >= deadline {
+                    gate.resume(
+                        throwing: GateError(
+                            code: "timeout",
+                            message: "AppleScript execution timed out after \(clampedTimeout)s"
+                        )
+                    )
+                    return
+                }
+
                 if let cleanTarget, let targetBundleID {
                     let descriptor = NSAppleEventDescriptor(bundleIdentifier: targetBundleID)
                     if let aeDesc = descriptor.aeDesc {
@@ -71,6 +82,16 @@ public final class AutomationProvider: @unchecked Sendable {
                         throwing: GateError(
                             code: "automation_error",
                             message: "Failed to initialize NSAppleScript"
+                        )
+                    )
+                    return
+                }
+
+                if gate.isSettled || Date() >= deadline {
+                    gate.resume(
+                        throwing: GateError(
+                            code: "timeout",
+                            message: "AppleScript execution timed out after \(clampedTimeout)s"
                         )
                     )
                     return
@@ -155,6 +176,12 @@ private final class OnceContinuation<T: Sendable>: @unchecked Sendable {
 
     init(_ continuation: CheckedContinuation<T, Error>) {
         self.continuation = continuation
+    }
+
+    var isSettled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuation == nil
     }
 
     func setTimeout(_ workItem: DispatchWorkItem) {
