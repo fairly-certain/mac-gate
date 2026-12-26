@@ -507,9 +507,13 @@ public enum JSONValue: Codable, Sendable, Equatable {
 
     public var intValue: Int? {
         switch self {
-        case .int(let i): return Int(i)
-        case .double(let d): return Int(d)
-        default: return nil
+        case .int(let i):
+            return Int(exactly: i)
+        case .double(let d):
+            guard d.isFinite else { return nil }
+            return Int(exactly: d)
+        default:
+            return nil
         }
     }
 

@@ -14,7 +14,10 @@ Instead of re-granting Camera, Microphone, Screen Recording, Accessibility, and 
 - **Files (Protected Folders / Full Disk Access)**:
   - `files.open`: passes a live open file descriptor over `SCM_RIGHTS` so local callers read at native disk speed with zero folder permissions of their own.
   - `files.read` and `files.list`: binary read and directory listing over Unix sockets or HTTPS, optionally restricted to canonical `allowed_paths`.
-- **Dynamic, self-advertising MCP (`macgate mcp`)**: queries live status on `initialize` and `tools/list`, populates `InitializeResult.instructions` with live granted capabilities, and filters advertised tools to only what is both granted on the Mac and allowed by the caller's scopes.
+  - `pick.file`: native macOS `NSOpenPanel` Powerbox picker (works without standing Full Disk Access).
+- **Scoped, ephemeral, and app-restricted tokens (`tokens.create`)**: per-capability scopes, canonical `allowed_paths`, `allowed_apps` window/AX isolation, `--ttl` expiry, `--uses` caps, and optional Touch ID / `LAContext` interactive approval gates (`--require-approval`).
+- **Durable redacted audit receipts (`audit.jsonl`)**: `0600` append-only JSONL with 5 MiB rotation and `macgate audit` / `audit.tail` inspection (never logs raw frames, typed text, AppleScript source, or tokens).
+- **Dynamic, self-advertising MCP (`macgate mcp`)**: queries live status on `initialize` and `tools/list`, populates `InitializeResult.instructions` with live granted capabilities and token restrictions, and filters advertised tools to only what is both granted on the Mac and allowed by the caller's scopes.
 
 ---
 
@@ -181,9 +184,24 @@ macgate files list ~/Desktop
 macgate files read ~/Desktop/notes.txt -o /tmp/notes.txt
 macgate files open ~/Desktop/notes.txt -o /tmp/notes.txt  # local SCM_RIGHTS FD pass
 macgate tokens list
-macgate tokens create --name NAME --scopes s1,s2 [--paths ~/Documents]
+macgate tokens create --name NAME --scopes s1,s2 [--paths ~/Documents] [--apps Safari,Simulator] [--ttl 15m] [--uses 5] [--require-approval ax:write]
 macgate tokens revoke --name NAME
+macgate audit [--limit 50]
+macgate pick file [--prompt "Choose a file"] [--open-fd -o /tmp/picked]
+macgate init --check
 macgate mcp
+```
+
+For ephemeral sandboxes (`somewhere` or remote jobs), `scripts/macgate-sandbox-env.sh` mints a short-lived scoped token, runs your command, and revokes the token automatically on exit:
+
+```bash
+./scripts/macgate-sandbox-env.sh --ttl 15m --scopes screen:snap,ax:read --apps Safari --exec <command>
+```
+
+For signed release archives and Homebrew cask rendering (`fairly-certain/homebrew-tap`):
+
+```bash
+./scripts/package-release.sh --version 0.2.0 [--notarize]
 ```
 
 Global flags accepted before or after subcommands: `--url`, `--socket`, `--host`, `--token`, `--no-token`, `--json`.

@@ -1814,7 +1814,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     raise MacGateUsageError(f"Unknown audio record argument: {a}")
                 i += 1
-            raw, data = client.request("audio.record", params, timeout=max(30.0, seconds + 15.0))
+            clamped_secs = min(max(0.0, seconds if math.isfinite(seconds) else 3.0), 60.0)
+            raw, data = client.request("audio.record", params, timeout=min(180.0, max(30.0, clamped_secs + 45.0)))
             _write_binary_output(data, out_path, "audio WAV", raw, json_out)
             return 0
         raise MacGateUsageError(f"Unknown audio subcommand: {sub}")
@@ -1970,7 +1971,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 raise MacGateUsageError(f"Unknown automation run argument: {a}")
             i += 1
-        raw, _ = client.request("automation.run", params, timeout=max(30.0, timeout_s + 10.0))
+        clamped_timeout = min(max(0.0, timeout_s if math.isfinite(timeout_s) else 10.0), 60.0)
+        raw, _ = client.request("automation.run", params, timeout=min(180.0, max(30.0, clamped_timeout + 40.0)))
         if json_out:
             _print_json(raw)
         else:

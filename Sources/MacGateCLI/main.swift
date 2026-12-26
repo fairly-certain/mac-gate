@@ -492,7 +492,8 @@ private func runCLI() throws -> Int32 {
                 }
                 i += 1
             }
-            client.setTimeout(seconds: max(30.0, seconds + 15.0))
+            let clampedSecs = min(max(0.0, seconds.isFinite ? seconds : 3.0), 60.0)
+            client.setTimeout(seconds: min(180.0, max(30.0, clampedSecs + 45.0)))
             let reply = try client.request(op: "audio.record", params: params)
             try writeBinaryOutput(data: reply.binary, outputPath: outputPath, label: "audio WAV", metadata: reply.result, jsonOutput: opts.jsonOutput)
             return 0
@@ -672,7 +673,8 @@ private func runCLI() throws -> Int32 {
             }
             i += 1
         }
-        client.setTimeout(seconds: max(30.0, timeoutS + 10.0))
+        let clampedTimeout = min(max(0.0, timeoutS.isFinite ? timeoutS : 10.0), 60.0)
+        client.setTimeout(seconds: min(180.0, max(30.0, clampedTimeout + 40.0)))
         let reply = try client.request(op: "automation.run", params: params)
         if opts.jsonOutput {
             try printJSON(reply.result)

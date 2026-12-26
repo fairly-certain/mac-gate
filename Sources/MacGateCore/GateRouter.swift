@@ -230,7 +230,8 @@ private final class GateRouterCore: Sendable {
             throw preCheckError
         }
 
-        if let approvalScopes = effectiveCaller.requireApprovalScopes,
+        if requiredScope != "status",
+           let approvalScopes = effectiveCaller.requireApprovalScopes,
            !approvalScopes.isEmpty,
            ScopePolicy.allows(grantedScopes: approvalScopes, required: requiredScope) {
             do {
@@ -330,16 +331,24 @@ private final class GateRouterCore: Sendable {
                         message: "Full-display screen.snap is blocked when token restricts allowed_apps; specify window_id"
                     )
                 }
-                if let owner = try? await screenProvider.windowOwner(windowID: wid),
-                   !ScopePolicy.allowsApp(
-                       allowedApps: allowedApps,
-                       appName: owner.appName,
-                       bundleID: owner.bundleID
-                   ) {
-                    return GateError(
-                        code: "scope_denied",
-                        message: "Window owner is outside this token's allowed_apps"
-                    )
+                do {
+                    guard let owner = try await screenProvider.windowOwner(windowID: wid) else {
+                        return GateError(code: "not_found", message: "Window \(wid) not found")
+                    }
+                    if !ScopePolicy.allowsApp(
+                        allowedApps: allowedApps,
+                        appName: owner.appName,
+                        bundleID: owner.bundleID
+                    ) {
+                        return GateError(
+                            code: "scope_denied",
+                            message: "Window owner is outside this token's allowed_apps"
+                        )
+                    }
+                } catch let error as GateError {
+                    return error
+                } catch {
+                    return GateError(code: "capture_failed", message: error.localizedDescription)
                 }
             case "ax.focused", "ax.type", "ax.hotkey":
                 let front = accessibilityProvider.frontmostAppInfo()
@@ -773,12 +782,17 @@ private final class GateRouterCore: Sendable {
             }
             let offset: Int64
             switch params["offset"] {
+            case nil, .null:
+                offset = 0
             case .int(let i):
                 offset = i
             case .double(let d):
-                offset = Int64(d)
+                guard d.isFinite, let exact = Int64(exactly: d) else {
+                    throw GateError(code: "invalid_params", message: "Param 'offset' must be an exact integer")
+                }
+                offset = exact
             default:
-                offset = 0
+                throw GateError(code: "invalid_params", message: "Param 'offset' must be an integer")
             }
             let maxBytes = params["max_bytes"]?.intValue ?? (4 * 1024 * 1024)
             let res = try filesProvider.readFile(path: path, offset: offset, maxBytes: maxBytes)
