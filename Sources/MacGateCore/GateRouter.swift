@@ -344,6 +344,12 @@ private final class GateRouterCore: Sendable {
                     message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
                 )
             }
+            if let rawWindowID = params["window_id"], rawWindowID != .null {
+                return GateError(
+                    code: "invalid_params",
+                    message: "screen.stream.start does not support 'window_id'; only full-display streaming is supported"
+                )
+            }
             let displayID: UInt32?
             do {
                 displayID = try parseOptionalUInt32(params: params, key: "display_id")
@@ -695,6 +701,12 @@ private final class GateRouterCore: Sendable {
                 throw GateError(
                     code: "scope_denied",
                     message: "Full-display screen.stream.start is blocked when token restricts allowed_apps"
+                )
+            }
+            if let rawWindowID = params["window_id"], rawWindowID != .null {
+                throw GateError(
+                    code: "invalid_params",
+                    message: "screen.stream.start does not support 'window_id'; only full-display streaming is supported"
                 )
             }
             let displayID = try parseOptionalUInt32(params: params, key: "display_id")
@@ -1084,10 +1096,15 @@ private final class GateRouterCore: Sendable {
             return params["path"]?.stringValue
         case "automation.run":
             return params["target_app"]?.stringValue
-        case "screen.snap", "screen.stream.start":
+        case "screen.snap":
             if let wid = params["window_id"]?.intValue {
                 return "window:\(wid)"
             }
+            if let did = params["display_id"]?.intValue {
+                return "display:\(did)"
+            }
+            return nil
+        case "screen.stream.start":
             if let did = params["display_id"]?.intValue {
                 return "display:\(did)"
             }

@@ -384,6 +384,13 @@ def main() -> int:
                 "invalid_params",
                 "non-positive pid must fail invalid_params",
             )
+            _expect_rpc_error(
+                admin,
+                "screen.stream.start",
+                {"window_id": 123},
+                "invalid_params",
+                "screen.stream.start must reject unsupported window_id",
+            )
             appr_tok, _ = mint_token(
                 admin,
                 "phase4-approval-precheck",
