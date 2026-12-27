@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-15
+    runs-on: groundbox-macos-6vcpu
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
