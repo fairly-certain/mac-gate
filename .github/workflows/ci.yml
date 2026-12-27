@@ -14,11 +14,8 @@ concurrency:
 
 jobs:
   check:
-    runs-on: groundbox-macos-6vcpu
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Run static and release build checks
-        run: make check
+    uses: fairly-certain/.github/.github/workflows/reusable-check-macos.yml@main
+    with:
+      size: small
+      timeout-minutes: 15
+      command: make check
