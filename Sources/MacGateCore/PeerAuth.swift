@@ -12,6 +12,50 @@ public final class PeerAuthenticator: @unchecked Sendable {
     private static let localPeerToken: Int32 = 0x006
     private static let tokenByteCount = 32
     private static let maxProcPathBytes = 4 * Int(MAXPATHLEN)
+    private static let maxProcArgsBufferBytes = 128 * 1024
+    private static let maxCapturedArgs = 32
+    private static let maxCapturedArgLength = 256
+
+    private static let excludedInterpreterNames: Set<String> = [
+        "bash", "zsh", "sh",
+        "python", "python3",
+        "node", "ruby", "perl",
+        "osascript", "curl", "wget", "swift"
+    ]
+
+    private static let pythonVersionedRegex = try! NSRegularExpression(
+        pattern: "^python3(\\.[0-9]+)+$"
+    )
+    private static let mgtTokenRegex = try! NSRegularExpression(
+        pattern: "mgt_[A-Za-z0-9_-]*"
+    )
+    private static let bearerRegex = try! NSRegularExpression(
+        pattern: "(?i)\\bbearer\\s+\\S+"
+    )
+    private static let querySecretRegex = try! NSRegularExpression(
+        pattern: "(?i)([?&](?:token|api_key|api-key|apikey|secret|password|access_token)=)[^&\\s]+"
+    )
+
+    private static let sensitiveFlagNames: Set<String> = [
+        "token", "password", "passwd", "secret",
+        "api-key", "api_key", "apikey",
+        "authorization", "auth-token", "auth_token",
+        "access-token", "access_token", "refresh-token", "refresh_token",
+        "private-key", "private_key", "bearer",
+        "cookie", "credential", "credentials"
+    ]
+
+    private static let sensitiveKeyFragments: [String] = [
+        "token", "secret", "password", "passwd",
+        "api_key", "api-key", "apikey", "authorization",
+        "private_key", "private-key", "access_key", "access-key", "bearer"
+    ]
+
+    public init(config: GateConfig, token: String, tokenStore: TokenStore) {
+        self.config = config
+        self.token = token
+        self.tokenStore = tokenStore
+    }
 
     public init() throws {
         let fm = FileManager.default
@@ -147,6 +191,10 @@ public final class PeerAuthenticator: @unchecked Sendable {
             }
         }
 
+        let parentInfo = pid > 0 ? Self.extractParentProcess(pid: pid) : (ppid: nil, path: nil, name: nil)
+        let redactedArgs = pid > 0 ? Self.extractCommandLineArgs(pid: pid) : nil
+        let exclusion = Self.isExcludedFromBlanketAuth(executablePath: executablePath)
+
         return CallerIdentity(
             pid: pid,
             uid: uid,
@@ -157,12 +205,18 @@ public final class PeerAuthenticator: @unchecked Sendable {
             signingID: signingID,
             cdHash: cdHash,
             signatureValid: signatureValid,
-            authMethod: .denied
+            authMethod: .denied,
+            parentPID: parentInfo.ppid,
+            parentPath: parentInfo.path,
+            parentName: parentInfo.name,
+            commandLineArgs: redactedArgs,
+            isExcludedInterpreterOrTemp: exclusion.excluded,
+            transport: "socket"
         )
     }
 
     public func authorize(caller: CallerIdentity, providedToken: String?, consumeUse: Bool = false) -> CallerIdentity {
-        authorizeWithReason(caller: caller, providedToken: providedToken, consumeUse: consumeUse).caller
+        authorizeDetailed(caller: caller, providedToken: providedToken, consumeUse: consumeUse).caller
     }
 
     public func authorizeWithReason(
@@ -170,8 +224,18 @@ public final class PeerAuthenticator: @unchecked Sendable {
         providedToken: String?,
         consumeUse: Bool = false
     ) -> (caller: CallerIdentity, denialReason: String?) {
+        let detailed = authorizeDetailed(caller: caller, providedToken: providedToken, consumeUse: consumeUse)
+        return (detailed.caller, detailed.denialReason)
+    }
+
+    public func authorizeDetailed(
+        caller: CallerIdentity,
+        providedToken: String?,
+        consumeUse: Bool = false
+    ) -> (caller: CallerIdentity, denialCode: String?, denialReason: String?) {
         var result = caller
         result.tokenName = nil
+        result.tokenID = nil
         result.grantedScopes = []
         result.allowedPaths = nil
         result.allowedApps = nil
@@ -180,18 +244,25 @@ public final class PeerAuthenticator: @unchecked Sendable {
         result.tokenMaxUses = nil
         result.tokenUsesCount = nil
 
+        let exclusion = Self.isExcludedFromBlanketAuth(executablePath: caller.executablePath)
+        result.isExcludedInterpreterOrTemp = exclusion.excluded
+        if let rawArgs = caller.commandLineArgs {
+            result.commandLineArgs = Self.redactCommandLineArgs(rawArgs)
+        }
+
         let trimmedToken = providedToken?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let raw = trimmedToken, raw.hasPrefix("mgt_") {
             // Never fall back to Team ID or local UID when an explicit mgt_ token was supplied.
             guard config.allowTokenAuth else {
                 result.authMethod = .denied
-                return (result, "Caller is not authorized")
+                return (result, "unauthorized", "Caller is not authorized")
             }
             switch tokenStore.authenticate(plaintext: raw, consumeUse: consumeUse) {
             case .valid(let record):
                 result.authMethod = .token
                 result.tokenName = record.name
+                result.tokenID = record.id
                 result.grantedScopes = record.scopes
                 result.allowedPaths = record.allowedPaths
                 result.allowedApps = record.allowedApps
@@ -199,19 +270,19 @@ public final class PeerAuthenticator: @unchecked Sendable {
                 result.tokenExpiresAt = record.expiresAt
                 result.tokenMaxUses = record.maxUses
                 result.tokenUsesCount = record.usesCount
-                return (result, nil)
+                return (result, nil, nil)
             case .revoked:
                 result.authMethod = .denied
-                return (result, "Token revoked")
+                return (result, "unauthorized", "Token revoked")
             case .expired:
                 result.authMethod = .denied
-                return (result, "Token expired")
+                return (result, "unauthorized", "Token expired")
             case .exhausted:
                 result.authMethod = .denied
-                return (result, "Token max_uses exhausted")
+                return (result, "unauthorized", "Token max_uses exhausted")
             case .notFound:
                 result.authMethod = .denied
-                return (result, "Caller is not authorized")
+                return (result, "unauthorized", "Caller is not authorized")
             }
         }
 
@@ -222,24 +293,295 @@ public final class PeerAuthenticator: @unchecked Sendable {
             result.authMethod = .token
             result.tokenName = "root"
             result.grantedScopes = ["*"]
-            return (result, nil)
-        } else if (trimmedToken == nil || trimmedToken == ""),
-                  caller.signatureValid,
-                  let team = caller.teamID,
-                  config.allowedTeamIDs.contains(team) {
-            result.authMethod = .teamID
-            result.grantedScopes = ["*"]
-            return (result, nil)
-        } else if config.allowAllLocalUsers,
-                  caller.uid == getuid(),
-                  (trimmedToken == nil || trimmedToken == "") {
-            result.authMethod = .localUID
-            result.grantedScopes = ["*"]
-            return (result, nil)
-        } else {
-            result.authMethod = .denied
-            return (result, "Caller is not authorized")
+            return (result, nil, nil)
         }
+
+        let hasNoToken = (trimmedToken == nil || trimmedToken == "")
+        let teamMatches = hasNoToken
+            && caller.signatureValid
+            && caller.teamID.map { config.allowedTeamIDs.contains($0) } == true
+        let localUIDMatches = hasNoToken
+            && config.allowAllLocalUsers
+            && caller.uid == getuid()
+
+        if teamMatches || localUIDMatches {
+            if exclusion.excluded {
+                result.authMethod = .denied
+                let reason = exclusion.reason ?? "excluded interpreter or temp directory"
+                return (
+                    result,
+                    "interpreter_requires_scoped_token",
+                    "Caller '\(caller.processName)' is excluded from blanket authorisation (\(reason)); supply an explicit scoped mgt_ token"
+                )
+            }
+            result.authMethod = teamMatches ? .teamID : .localUID
+            result.grantedScopes = ["*"]
+            return (result, nil, nil)
+        }
+
+        result.authMethod = .denied
+        return (result, "unauthorized", "Caller is not authorized")
+    }
+
+    // MARK: - Caller lineage & interpreter/temp-dir exclusion
+
+    public static func extractParentProcess(pid: Int32) -> (ppid: Int32?, path: String?, name: String?) {
+        guard pid > 0 else { return (nil, nil, nil) }
+        var bsdInfo = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, expectedSize)
+        guard ret == expectedSize, let ppid = Int32(exactly: bsdInfo.pbi_ppid), ppid > 0 else {
+            return (nil, nil, nil)
+        }
+
+        var pathBuf = [CChar](repeating: 0, count: maxProcPathBytes)
+        let pathLen = proc_pidpath(ppid, &pathBuf, UInt32(pathBuf.count))
+        let parentPath: String?
+        if pathLen > 0 {
+            let bytes = pathBuf.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
+            let decoded = String(decoding: bytes, as: UTF8.self)
+            parentPath = decoded.isEmpty ? nil : decoded
+        } else {
+            parentPath = nil
+        }
+        let parentName = parentPath.map { ($0 as NSString).lastPathComponent }
+        return (ppid: ppid, path: parentPath, name: parentName)
+    }
+
+    public static func extractCommandLineArgs(pid: Int32) -> [String]? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: size_t = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0,
+              size >= MemoryLayout<Int32>.size,
+              size <= maxProcArgsBufferBytes else {
+            return nil
+        }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        let status = buffer.withUnsafeMutableBytes { rawBuf in
+            sysctl(&mib, UInt32(mib.count), rawBuf.baseAddress, &size, nil, 0)
+        }
+        guard status == 0, size >= MemoryLayout<Int32>.size else {
+            return nil
+        }
+
+        let data = Data(buffer.prefix(size))
+        let parsed = parseProcArgs2Buffer(data, maxArgs: maxCapturedArgs, maxArgLength: maxCapturedArgLength)
+        return parsed.isEmpty ? nil : redactCommandLineArgs(parsed, maxArgs: maxCapturedArgs, maxArgLength: maxCapturedArgLength)
+    }
+
+    /// Parses a macOS `KERN_PROCARGS2` buffer into argv strings (bounded by `maxArgs` and `maxArgLength`).
+    public static func parseProcArgs2Buffer(
+        _ data: Data,
+        maxArgs: Int = 32,
+        maxArgLength: Int = 256
+    ) -> [String] {
+        guard data.count >= MemoryLayout<Int32>.size, maxArgs > 0 else {
+            return []
+        }
+        let bytes = [UInt8](data)
+        let argc = Int(
+            Int32(bytes[0])
+                | (Int32(bytes[1]) << 8)
+                | (Int32(bytes[2]) << 16)
+                | (Int32(bytes[3]) << 24)
+        )
+        guard argc > 0 else { return [] }
+        let limit = min(argc, maxArgs)
+
+        var idx = MemoryLayout<Int32>.size
+        // Skip exec_path C string.
+        while idx < bytes.count && bytes[idx] != 0 {
+            idx += 1
+        }
+        // Skip NUL padding between exec_path and argv[0].
+        while idx < bytes.count && bytes[idx] == 0 {
+            idx += 1
+        }
+
+        var args: [String] = []
+        args.reserveCapacity(limit)
+        while args.count < limit && idx < bytes.count {
+            let start = idx
+            while idx < bytes.count && bytes[idx] != 0 {
+                idx += 1
+            }
+            let raw = String(decoding: bytes[start..<idx], as: UTF8.self)
+            let clipped = raw.count > maxArgLength ? String(raw.prefix(maxArgLength)) : raw
+            args.append(clipped)
+            idx += 1 // Skip terminating NUL
+        }
+        return args
+    }
+
+    /// Redacts sensitive flag values, header values, KEY=VALUE secrets, Bearer tokens, and `mgt_` tokens.
+    public static func redactCommandLineArgs(
+        _ args: [String],
+        maxArgs: Int = 32,
+        maxArgLength: Int = 256
+    ) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(min(args.count, maxArgs))
+        var redactNext = false
+
+        for arg in args.prefix(maxArgs) {
+            if redactNext {
+                result.append("[REDACTED]")
+                redactNext = false
+                continue
+            }
+
+            let trimmedLower = arg.trimmingCharacters(in: .whitespaces).lowercased()
+
+            // Authorization header passed as standalone arg followed by value.
+            if trimmedLower == "authorization" || trimmedLower == "authorization:" {
+                result.append(arg)
+                redactNext = true
+                continue
+            }
+
+            // Authorization: <value> or Authorization=<value>
+            if trimmedLower.hasPrefix("authorization:") || trimmedLower.hasPrefix("authorization=") {
+                result.append("Authorization: [REDACTED]")
+                continue
+            }
+
+            // Long/short flags like --token value, --api-key=secret, -password=secret.
+            if arg.hasPrefix("-") && arg.count > 1 {
+                if let eqIdx = arg.firstIndex(of: "=") {
+                    let flagPart = String(arg[..<eqIdx])
+                    let normalizedFlag = flagPart.drop(while: { $0 == "-" }).lowercased()
+                    if sensitiveFlagNames.contains(normalizedFlag) || isSensitiveKey(normalizedFlag) {
+                        result.append("\(flagPart)=[REDACTED]")
+                        continue
+                    }
+                } else {
+                    let normalizedFlag = arg.drop(while: { $0 == "-" }).lowercased()
+                    if sensitiveFlagNames.contains(normalizedFlag) {
+                        result.append(arg)
+                        redactNext = true
+                        continue
+                    }
+                }
+            } else if let eqIdx = arg.firstIndex(of: "=") {
+                let rawKey = String(arg[..<eqIdx])
+                if !rawKey.isEmpty, isSensitiveKey(rawKey.lowercased()) {
+                    result.append("\(rawKey)=[REDACTED]")
+                    continue
+                }
+            }
+
+            var sanitized = redactInlineSecrets(in: arg)
+            if sanitized.count > maxArgLength {
+                sanitized = String(sanitized.prefix(maxArgLength))
+            }
+            result.append(sanitized)
+        }
+        return result
+    }
+
+    private static func isSensitiveKey(_ lowercasedKey: String) -> Bool {
+        sensitiveKeyFragments.contains { lowercasedKey.contains($0) }
+    }
+
+    private static func redactInlineSecrets(in input: String) -> String {
+        var out = input
+        out = mgtTokenRegex.stringByReplacingMatches(
+            in: out,
+            range: NSRange(out.startIndex..., in: out),
+            withTemplate: "mgt_[REDACTED]"
+        )
+        out = bearerRegex.stringByReplacingMatches(
+            in: out,
+            range: NSRange(out.startIndex..., in: out),
+            withTemplate: "Bearer [REDACTED]"
+        )
+        out = querySecretRegex.stringByReplacingMatches(
+            in: out,
+            range: NSRange(out.startIndex..., in: out),
+            withTemplate: "$1[REDACTED]"
+        )
+        return out
+    }
+
+    public static func resolveCanonicalExecutablePath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let resolvedCStr = realpath(trimmed, nil) {
+            defer { free(resolvedCStr) }
+            return stripTrailingSlash(String(cString: resolvedCStr))
+        }
+        if let canonical = ScopePolicy.canonicalizePath(trimmed) {
+            return canonical
+        }
+        return stripTrailingSlash(URL(fileURLWithPath: trimmed).standardizedFileURL.path)
+    }
+
+    public static func isExcludedFromBlanketAuth(executablePath: String) -> (excluded: Bool, reason: String?) {
+        let trimmed = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (false, nil)
+        }
+
+        let standardizedOriginal = stripTrailingSlash(URL(fileURLWithPath: trimmed).standardizedFileURL.path)
+        let resolvedPath = resolveCanonicalExecutablePath(trimmed)
+
+        let candidates = (resolvedPath == standardizedOriginal || resolvedPath.isEmpty)
+            ? [standardizedOriginal]
+            : [standardizedOriginal, resolvedPath]
+
+        for candidate in candidates {
+            let basename = (candidate as NSString).lastPathComponent.lowercased()
+            if isExcludedInterpreterBasename(basename) {
+                return (true, "interpreter '\(basename)'")
+            }
+        }
+
+        let homeDir = NSHomeDirectory()
+        let rawExcludedDirs = [
+            "/tmp",
+            "/private/tmp",
+            (homeDir as NSString).appendingPathComponent("Downloads"),
+            (homeDir as NSString).appendingPathComponent("Desktop")
+        ]
+        var excludedPrefixes: [String] = []
+        for dir in rawExcludedDirs {
+            let std = stripTrailingSlash(URL(fileURLWithPath: dir).standardizedFileURL.path)
+            if !excludedPrefixes.contains(std) {
+                excludedPrefixes.append(std)
+            }
+            let canon = resolveCanonicalExecutablePath(dir)
+            if !canon.isEmpty && !excludedPrefixes.contains(canon) {
+                excludedPrefixes.append(canon)
+            }
+        }
+
+        for candidate in candidates {
+            for prefix in excludedPrefixes {
+                if candidate == prefix || candidate.hasPrefix(prefix + "/") {
+                    return (true, "untrusted directory '\(prefix)'")
+                }
+            }
+        }
+
+        return (false, nil)
+    }
+
+    private static func isExcludedInterpreterBasename(_ lowercasedName: String) -> Bool {
+        if excludedInterpreterNames.contains(lowercasedName) {
+            return true
+        }
+        let range = NSRange(lowercasedName.startIndex..., in: lowercasedName)
+        return pythonVersionedRegex.firstMatch(in: lowercasedName, range: range) != nil
+    }
+
+    private static func stripTrailingSlash(_ path: String) -> String {
+        var out = path
+        while out.count > 1 && out.hasSuffix("/") {
+            out.removeLast()
+        }
+        return out.isEmpty ? "/" : out
     }
 
     static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {

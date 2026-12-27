@@ -266,6 +266,7 @@ public final class CameraProvider: NSObject, AVCaptureVideoDataOutputSampleBuffe
         lock.lock()
         for (_, sub) in subscribers {
             sub.stopped = true
+            sub.ring.seal()
         }
         subscribers.removeAll()
 
@@ -627,6 +628,7 @@ public final class CameraProvider: NSObject, AVCaptureVideoDataOutputSampleBuffe
                 return false
             }
             removed.stopped = true
+            removed.ring.seal()
             return subscribers.isEmpty
                 && snapshotWaiters.isEmpty
                 && firstFrameWaiters.isEmpty

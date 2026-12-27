@@ -375,6 +375,10 @@ public final class TokenStore: @unchecked Sendable {
     }
 
     public func revokeToken(name: String?, id: String?) throws -> Int {
+        try revokeTokenRecords(name: name, id: id).count
+    }
+
+    public func revokeTokenRecords(name: String?, id: String?) throws -> [ScopedTokenRecord] {
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedName = (trimmedName?.isEmpty == false) ? trimmedName : nil
         let trimmedID = id?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -391,7 +395,7 @@ public final class TokenStore: @unchecked Sendable {
         defer { lock.unlock() }
 
         let previous = records
-        var revokedCount = 0
+        var revokedRecords: [ScopedTokenRecord] = []
         for idx in records.indices {
             if records[idx].revoked {
                 continue
@@ -400,11 +404,11 @@ public final class TokenStore: @unchecked Sendable {
             let nameMatches = normalizedName == nil || records[idx].name == normalizedName
             if idMatches && nameMatches {
                 records[idx].revoked = true
-                revokedCount += 1
+                revokedRecords.append(records[idx])
             }
         }
 
-        if revokedCount > 0 {
+        if !revokedRecords.isEmpty {
             do {
                 try persistLocked()
             } catch {
@@ -413,7 +417,17 @@ public final class TokenStore: @unchecked Sendable {
             }
         }
 
-        return revokedCount
+        return revokedRecords
+    }
+
+    public func tokenHash(forID id: String?) -> String? {
+        guard let normalized = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return records.first(where: { $0.id.lowercased() == normalized })?.tokenHash
     }
 
     public func authenticate(plaintext: String) -> ScopedTokenRecord? {

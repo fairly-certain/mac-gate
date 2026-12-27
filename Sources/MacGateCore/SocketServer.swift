@@ -318,9 +318,15 @@ public final class SocketServer: @unchecked Sendable {
                 }
 
                 let eventGate = RequestEventGate(connection: connection)
-                let eventWriter = StreamEventWriter { line in
-                    eventGate.send(line)
-                }
+                let eventWriter = StreamEventWriter(
+                    sendLine: { line in
+                        eventGate.send(line)
+                    },
+                    abortHandler: { eventLine in
+                        eventGate.discard()
+                        connection.abortStreamAndClose(eventLine: eventLine)
+                    }
+                )
 
                 let result = invokeHandler(request: request, caller: caller, eventWriter: eventWriter)
 
@@ -512,7 +518,7 @@ private final class ResultBox: @unchecked Sendable {
     }
 }
 
-private final class ClientConnection: @unchecked Sendable {
+final class ClientConnection: @unchecked Sendable {
     private static let maxPendingEvents = 8
     private static let maxConsecutiveDrops = 120
 
@@ -600,6 +606,34 @@ private final class ClientConnection: @unchecked Sendable {
         invalidateStreamEvents()
     }
 
+    /// Emits a terminal abort event (best-effort) and shuts down the peer socket without
+    /// recursively calling `activeStream.stop()`. Lock order matches `drainEvents()`/`closeFDOnce()`.
+    func abortStreamAndClose(eventLine: Data?) {
+        stateLock.lock()
+        stopping = true
+        activeStream = nil
+        stateLock.unlock()
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        eventLock.lock()
+        eventsDead = true
+        eventGeneration &+= 1
+        eventPending.removeAll()
+        eventLock.unlock()
+
+        stateLock.lock()
+        let alreadyClosed = fdClosed
+        stateLock.unlock()
+        guard !alreadyClosed else { return }
+
+        if let eventLine, !eventLine.isEmpty {
+            _ = SocketServer.writeAllLocked(fd: fd, data: eventLine)
+        }
+        _ = shutdown(fd, SHUT_RDWR)
+    }
+
     func currentEventGeneration() -> UInt64 {
         eventLock.lock()
         defer { eventLock.unlock() }
@@ -665,7 +699,7 @@ private final class ClientConnection: @unchecked Sendable {
         )
     }
 
-    func sendResponseAndFlushGate(
+    fileprivate func sendResponseAndFlushGate(
         envelope: GateResponseEnvelope,
         fdToTransfer: Int32?,
         closeFDAfterSend: Bool,

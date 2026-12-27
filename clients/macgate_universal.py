@@ -700,19 +700,30 @@ def _schema(properties: dict[str, Any] | None = None, required: list[str] | None
     return s
 
 
+def _annotations(*, read_only: bool, destructive: bool, idempotent: bool) -> dict[str, bool]:
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+    }
+
+
 ALL_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "macgate_status",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "Return MacGate daemon status, caller identity, active streams, and macOS TCC permission states.",
         "inputSchema": _schema(),
     },
     {
         "name": "macgate_camera_list",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "List available video capture devices on the Mac.",
         "inputSchema": _schema(),
     },
     {
         "name": "macgate_camera_snap",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Capture a JPEG snapshot from the Mac camera. Returns an image content block unless output_path is specified.",
         "inputSchema": _schema(
             {
@@ -727,11 +738,13 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_screen_displays",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "List connected displays and visible windows.",
         "inputSchema": _schema(),
     },
     {
         "name": "macgate_screen_snap",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Capture a screenshot of a display or window. Returns an image content block unless output_path is specified.",
         "inputSchema": _schema(
             {
@@ -748,11 +761,13 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_audio_devices",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "List available audio input devices on the Mac.",
         "inputSchema": _schema(),
     },
     {
         "name": "macgate_audio_record",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Record microphone or system audio to a 16-bit PCM WAV file and return its path and level metadata.",
         "inputSchema": _schema(
             {
@@ -768,6 +783,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_focused",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "Inspect the frontmost application, focused window, focused element, and bounded Accessibility UI tree.",
         "inputSchema": _schema(
             {
@@ -778,6 +794,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_windows",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "List visible windows across running applications via Accessibility.",
         "inputSchema": _schema(
             {
@@ -787,6 +804,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_click",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Synthesise a mouse click at screen coordinates via CGEvent.",
         "inputSchema": _schema(
             {
@@ -804,6 +822,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_type",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Type UTF-8 text into the focused UI element via CGEvent.",
         "inputSchema": _schema(
             {
@@ -818,6 +837,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_hotkey",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Press a keyboard shortcut combo (modifiers: cmd, ctrl, opt, shift).",
         "inputSchema": _schema(
             {
@@ -833,6 +853,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_ax_action",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Perform a safe logged Accessibility action (raise window or press button).",
         "inputSchema": _schema(
             {
@@ -847,6 +868,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_automation_run",
+        "annotations": _annotations(read_only=False, destructive=True, idempotent=False),
         "description": "Run AppleScript via NSAppleScript and return its output and duration.",
         "inputSchema": _schema(
             {
@@ -859,6 +881,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_files_list",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "List directory entries on the Mac via MacGate.",
         "inputSchema": _schema(
             {
@@ -870,6 +893,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_files_read",
+        "annotations": _annotations(read_only=True, destructive=False, idempotent=True),
         "description": "Read a file from the Mac via MacGate. Returns UTF-8 text or base64 with is_base64 indicator.",
         "inputSchema": _schema(
             {
@@ -882,6 +906,7 @@ ALL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "macgate_pick_file",
+        "annotations": _annotations(read_only=False, destructive=False, idempotent=False),
         "description": (
             "Show a native macOS Powerbox file/folder picker (NSOpenPanel) without requiring Full Disk Access. "
             "Returns chosen paths or cancelled=true."

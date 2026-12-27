@@ -134,10 +134,34 @@ public final class ApprovalGate: @unchecked Sendable {
 
     public init() {}
 
+    public static func formatCallerLineage(_ caller: CallerIdentity) -> String {
+        var parts: [String] = []
+        if caller.signatureValid {
+            if let team = caller.teamID, !team.isEmpty {
+                parts.append("signed, team=\(team)")
+            } else {
+                parts.append("signed, ad-hoc")
+            }
+        } else {
+            parts.append("unsigned")
+        }
+        if let parentPath = caller.parentPath, !parentPath.isEmpty {
+            parts.append("parent=\(parentPath)")
+        }
+        if let rawArgs = caller.commandLineArgs, !rawArgs.isEmpty {
+            let redacted = PeerAuthenticator.redactCommandLineArgs(rawArgs)
+            let joined = redacted.joined(separator: " ")
+            let clipped = joined.count > 160 ? String(joined.prefix(157)) + "..." : joined
+            parts.append("argv=\(clipped)")
+        }
+        return parts.joined(separator: "; ")
+    }
+
     public func requestApproval(
         callerLabel: String,
         op: String,
         targetSummary: String?,
+        callerLineage: String? = nil,
         timeoutSeconds: Double = 30.0
     ) async throws {
         let effectiveTimeout = (timeoutSeconds.isFinite && timeoutSeconds > 0)
@@ -154,11 +178,15 @@ public final class ApprovalGate: @unchecked Sendable {
         }
 
         let trimmedTarget = targetSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let reason: String
+        var reason: String
         if let target = trimmedTarget, !target.isEmpty {
             reason = "MacGate: allow '\(callerLabel)' to run '\(op)' (\(target))"
         } else {
             reason = "MacGate: allow '\(callerLabel)' to run '\(op)'"
+        }
+        if let lineage = callerLineage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lineage.isEmpty {
+            reason += " [\(lineage)]"
         }
 
         let contextBox = ContextBox(LAContext())

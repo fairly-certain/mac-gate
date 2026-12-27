@@ -13,8 +13,113 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
     private static let defaultSystemSampleRate = 48_000
     private static let floorDecibels = -120.0
 
+    /// Coordinates cancellation and serialised, at-most-once teardown for a single recording.
+    final class RecordingHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var aborted = false
+        private var abortReason: String?
+        private var didTeardown = false
+        private var teardown: (@Sendable () -> Void)?
+
+        var isAborted: Bool {
+            lock.withLock { aborted }
+        }
+
+        var reason: String? {
+            lock.withLock { abortReason }
+        }
+
+        /// Installs the teardown closure. If cancellation already happened, runs it immediately once.
+        func setTeardown(_ closure: @escaping @Sendable () -> Void) {
+            let runNow: (@Sendable () -> Void)? = lock.withLock {
+                if didTeardown {
+                    return nil
+                }
+                if aborted {
+                    didTeardown = true
+                    return closure
+                }
+                teardown = closure
+                return nil
+            }
+            runNow?()
+        }
+
+        /// Marks the recording aborted (preserving the first reason) and executes teardown at most once.
+        func cancel(reason: String) {
+            let work: (@Sendable () -> Void)? = lock.withLock {
+                if !aborted {
+                    aborted = true
+                    abortReason = reason
+                }
+                guard !didTeardown, let closure = teardown else {
+                    return nil
+                }
+                didTeardown = true
+                teardown = nil
+                return closure
+            }
+            work?()
+        }
+
+        /// Executes teardown at most once without flipping `aborted` (used by normal completion `defer`).
+        func finish() {
+            let work: (@Sendable () -> Void)? = lock.withLock {
+                guard !didTeardown, let closure = teardown else {
+                    return nil
+                }
+                didTeardown = true
+                teardown = nil
+                return closure
+            }
+            work?()
+        }
+    }
+
+    private final class EngineHolder: @unchecked Sendable {
+        let engine: AVAudioEngine
+        let inputNode: AVAudioInputNode
+        init(engine: AVAudioEngine, inputNode: AVAudioInputNode) {
+            self.engine = engine
+            self.inputNode = inputNode
+        }
+    }
+
+    private final class SCStreamHolder: @unchecked Sendable {
+        let stream: SCStream
+        init(stream: SCStream) {
+            self.stream = stream
+        }
+    }
+
+    private let recordingsLock = NSLock()
+    private var activeRecordings: [String: RecordingHandle] = [:]
+
     public override init() {
         super.init()
+    }
+
+    func registerRecordingHandle(id: String, handle: RecordingHandle) {
+        recordingsLock.withLock {
+            activeRecordings[id] = handle
+        }
+    }
+
+    func unregisterRecordingHandle(id: String) {
+        recordingsLock.withLock {
+            _ = activeRecordings.removeValue(forKey: id)
+        }
+    }
+
+    public func stopAllRecordings(reason: String = "paused") {
+        let handles = recordingsLock.withLock { () -> [RecordingHandle] in
+            let current = Array(activeRecordings.values)
+            activeRecordings.removeAll()
+            return current
+        }
+        for handle in handles {
+            handle.cancel(reason: reason)
+        }
     }
 
     public func micPermissionStatus() -> PermissionStatus {
@@ -56,7 +161,8 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
     public func record(
         source: String,
         seconds: Double,
-        sampleRate: Int?
+        sampleRate: Int?,
+        onRegisterAbort: (@Sendable (@escaping @Sendable (String) -> Void) -> Void)? = nil
     ) async throws -> (wav: Data, metadata: JSONValue) {
         let normalizedSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalizedSource == "mic" || normalizedSource == "system" else {
@@ -78,14 +184,34 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
         let channels: Int
         let framesCaptured: Int
 
+        let recordingID = UUID().uuidString.lowercased()
+        let handle = RecordingHandle()
+        registerRecordingHandle(id: recordingID, handle: handle)
+        defer {
+            unregisterRecordingHandle(id: recordingID)
+            handle.finish()
+        }
+        onRegisterAbort?({ [weak self] reason in
+            self?.unregisterRecordingHandle(id: recordingID)
+            handle.cancel(reason: reason)
+        })
+
         if normalizedSource == "mic" {
             channels = 1
-            let captured = try await recordMicrophone(seconds: clampedSeconds, sampleRate: targetSampleRate)
+            let captured = try await recordMicrophone(
+                handle: handle,
+                seconds: clampedSeconds,
+                sampleRate: targetSampleRate
+            )
             pcmSamples = captured.samples
             framesCaptured = captured.framesCaptured
         } else {
             channels = 2
-            let captured = try await recordSystemAudio(seconds: clampedSeconds, sampleRate: targetSampleRate)
+            let captured = try await recordSystemAudio(
+                handle: handle,
+                seconds: clampedSeconds,
+                sampleRate: targetSampleRate
+            )
             pcmSamples = captured.samples
             framesCaptured = captured.framesCaptured
         }
@@ -114,6 +240,7 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
     // MARK: - Microphone Capture
 
     private func recordMicrophone(
+        handle: RecordingHandle,
         seconds: Double,
         sampleRate: Int
     ) async throws -> (samples: [Int16], framesCaptured: Int) {
@@ -190,9 +317,17 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
             accumulator.append(pointer, frames: count)
         }
 
+        let engineHolder = EngineHolder(engine: engine, inputNode: inputNode)
+        handle.setTeardown {
+            engineHolder.inputNode.removeTap(onBus: 0)
+            engineHolder.engine.stop()
+        }
         defer {
-            inputNode.removeTap(onBus: 0)
-            engine.stop()
+            handle.finish()
+        }
+
+        if handle.isAborted {
+            throw GateError(code: "cancelled", message: "Audio recording aborted (\(handle.reason ?? "cancelled"))")
         }
 
         engine.prepare()
@@ -207,8 +342,12 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
 
         let deadlineNs = MonotonicClock.uptimeNanoseconds() + UInt64((seconds + 0.15) * 1_000_000_000.0)
         while !accumulator.isFull && MonotonicClock.uptimeNanoseconds() < deadlineNs {
-            if Task.isCancelled { break }
+            if Task.isCancelled || handle.isAborted { break }
             try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        if handle.isAborted {
+            throw GateError(code: "cancelled", message: "Audio recording aborted (\(handle.reason ?? "cancelled"))")
         }
 
         return accumulator.snapshot()
@@ -217,6 +356,7 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
     // MARK: - System Audio Capture (ScreenCaptureKit)
 
     private func recordSystemAudio(
+        handle: RecordingHandle,
         seconds: Double,
         sampleRate: Int
     ) async throws -> (samples: [Int16], framesCaptured: Int) {
@@ -262,6 +402,20 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
         let output = SystemAudioStreamOutput(accumulator: accumulator)
         let queue = DispatchQueue(label: "com.macgate.audio.system", qos: .userInteractive)
         let stream = SCStream(filter: filter, configuration: config, delegate: output)
+        let streamHolder = SCStreamHolder(stream: stream)
+        handle.setTeardown {
+            Task {
+                try? await streamHolder.stream.stopCapture()
+                try? streamHolder.stream.removeStreamOutput(output, type: .audio)
+            }
+        }
+        defer {
+            handle.finish()
+        }
+
+        if handle.isAborted {
+            throw GateError(code: "cancelled", message: "System audio recording aborted (\(handle.reason ?? "cancelled"))")
+        }
 
         do {
             try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
@@ -276,14 +430,17 @@ public final class AudioProvider: NSObject, @unchecked Sendable {
         let waitMs = max(1, Int64((seconds * 1000.0).rounded()))
         let deadlineNs = MonotonicClock.uptimeNanoseconds() + UInt64(waitMs) * 1_000_000
         while MonotonicClock.uptimeNanoseconds() < deadlineNs {
-            if Task.isCancelled || output.hasError { break }
+            if Task.isCancelled || handle.isAborted || output.hasError { break }
             let remainingNs = deadlineNs - min(deadlineNs, MonotonicClock.uptimeNanoseconds())
             let sleepMs = min(Int64(50), max(Int64(1), Int64(remainingNs / 1_000_000)))
             try? await Task.sleep(for: .milliseconds(sleepMs))
         }
 
-        try? await stream.stopCapture()
-        try? stream.removeStreamOutput(output, type: .audio)
+        handle.finish()
+
+        if handle.isAborted {
+            throw GateError(code: "cancelled", message: "System audio recording aborted (\(handle.reason ?? "cancelled"))")
+        }
 
         let captured = accumulator.snapshot()
         if captured.framesCaptured == 0 {

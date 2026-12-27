@@ -70,6 +70,13 @@ public struct CallerIdentity: Codable, Sendable {
     public var tokenExpiresAt: Date?
     public var tokenMaxUses: Int?
     public var tokenUsesCount: Int?
+    public var tokenID: String?
+    public var parentPID: Int32?
+    public var parentPath: String?
+    public var parentName: String?
+    public var commandLineArgs: [String]?
+    public var isExcludedInterpreterOrTemp: Bool?
+    public var transport: String?
 
     public init(
         pid: Int32,
@@ -89,7 +96,14 @@ public struct CallerIdentity: Codable, Sendable {
         requireApprovalScopes: [String]? = nil,
         tokenExpiresAt: Date? = nil,
         tokenMaxUses: Int? = nil,
-        tokenUsesCount: Int? = nil
+        tokenUsesCount: Int? = nil,
+        tokenID: String? = nil,
+        parentPID: Int32? = nil,
+        parentPath: String? = nil,
+        parentName: String? = nil,
+        commandLineArgs: [String]? = nil,
+        isExcludedInterpreterOrTemp: Bool? = nil,
+        transport: String? = nil
     ) {
         self.pid = pid
         self.uid = uid
@@ -109,10 +123,17 @@ public struct CallerIdentity: Codable, Sendable {
         self.tokenExpiresAt = tokenExpiresAt
         self.tokenMaxUses = tokenMaxUses
         self.tokenUsesCount = tokenUsesCount
+        self.tokenID = tokenID
+        self.parentPID = parentPID
+        self.parentPath = parentPath
+        self.parentName = parentName
+        self.commandLineArgs = commandLineArgs
+        self.isExcludedInterpreterOrTemp = isExcludedInterpreterOrTemp
+        self.transport = transport
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, uid, gid
+        case pid, uid, gid, transport
         case executablePath = "executable_path"
         case processName = "process_name"
         case teamID = "team_id"
@@ -121,6 +142,7 @@ public struct CallerIdentity: Codable, Sendable {
         case signatureValid = "signature_valid"
         case authMethod = "auth_method"
         case tokenName = "token_name"
+        case tokenID = "token_id"
         case grantedScopes = "granted_scopes"
         case allowedPaths = "allowed_paths"
         case allowedApps = "allowed_apps"
@@ -128,6 +150,11 @@ public struct CallerIdentity: Codable, Sendable {
         case tokenExpiresAt = "token_expires_at"
         case tokenMaxUses = "token_max_uses"
         case tokenUsesCount = "token_uses_count"
+        case parentPID = "parent_pid"
+        case parentPath = "parent_path"
+        case parentName = "parent_name"
+        case commandLineArgs = "argv"
+        case isExcludedInterpreterOrTemp = "excluded_from_blanket_auth"
     }
 }
 
@@ -281,6 +308,10 @@ public struct AuditReceipt: Codable, Sendable, Identifiable {
     public let ok: Bool
     public let errorCode: String?
     public let durationMs: Double
+    public let parentPath: String?
+    public let teamID: String?
+    public let signatureValid: Bool?
+    public let argv: [String]?
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -295,7 +326,11 @@ public struct AuditReceipt: Codable, Sendable, Identifiable {
         target: String? = nil,
         ok: Bool,
         errorCode: String? = nil,
-        durationMs: Double
+        durationMs: Double,
+        parentPath: String? = nil,
+        teamID: String? = nil,
+        signatureValid: Bool? = nil,
+        argv: [String]? = nil
     ) {
         self.id = id
         self.ts = ts
@@ -310,10 +345,14 @@ public struct AuditReceipt: Codable, Sendable, Identifiable {
         self.ok = ok
         self.errorCode = errorCode
         self.durationMs = durationMs
+        self.parentPath = parentPath
+        self.teamID = teamID
+        self.signatureValid = signatureValid
+        self.argv = argv
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, ts, op, scope, target, ok
+        case id, ts, op, scope, target, ok, argv
         case callerProcess = "caller_process"
         case callerPID = "caller_pid"
         case authMethod = "auth_method"
@@ -321,6 +360,9 @@ public struct AuditReceipt: Codable, Sendable, Identifiable {
         case signingID = "signing_id"
         case errorCode = "error_code"
         case durationMs = "duration_ms"
+        case parentPath = "parent_path"
+        case teamID = "team_id"
+        case signatureValid = "signature_valid"
     }
 }
 
@@ -642,9 +684,14 @@ public struct RouteResult: Sendable {
 
 public struct StreamEventWriter: Sendable {
     private let _sendLine: @Sendable (Data) -> Bool
+    private let _abortHandler: (@Sendable (Data?) -> Void)?
 
-    public init(sendLine: @escaping @Sendable (Data) -> Bool) {
+    public init(
+        sendLine: @escaping @Sendable (Data) -> Bool,
+        abortHandler: (@Sendable (Data?) -> Void)? = nil
+    ) {
         self._sendLine = sendLine
+        self._abortHandler = abortHandler
     }
 
     @discardableResult
@@ -654,6 +701,22 @@ public struct StreamEventWriter: Sendable {
         }
         data.append(0x0A)
         return _sendLine(data)
+    }
+
+    /// Emits an optional terminal JSON event (best-effort) and tears down the stream connection.
+    public func abort(withEvent payload: [String: JSONValue]?) {
+        let encoded: Data?
+        if let payload, var data = try? JSONEncoder().encode(JSONValue.object(payload)) {
+            data.append(0x0A)
+            encoded = data
+        } else {
+            encoded = nil
+        }
+        if let _abortHandler {
+            _abortHandler(encoded)
+        } else if let encoded {
+            _ = _sendLine(encoded)
+        }
     }
 }
 

@@ -12,6 +12,16 @@ public final class ShmRingBuffer: @unchecked Sendable {
     private let basePtr: UnsafeMutableRawPointer
     private let lock = NSLock()
     private var seq: UInt64 = 0
+    private var sealed: Bool = false
+
+    public var isSealed: Bool {
+        lock.withLock { sealed }
+    }
+
+    /// Permanently prevents any further frames from being written to this ring buffer.
+    public func seal() {
+        lock.withLock { sealed = true }
+    }
 
     public init(slots: Int = 4, slotBytes: Int) throws {
         let headerBytes = ShmRingConstants.headerBytes
@@ -120,6 +130,10 @@ public final class ShmRingBuffer: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
+
+        guard !sealed else {
+            return nil
+        }
 
         let nextSeq = seq &+ 1
         let slot = Int(nextSeq % UInt64(slots))

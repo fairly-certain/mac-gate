@@ -2,7 +2,12 @@ import Darwin
 import Foundation
 
 public final class HTTPBridgeServer: @unchecked Sendable {
-    public let port: UInt16
+    private let configuredPort: UInt16
+    private var boundPort: UInt16?
+
+    public var port: UInt16 {
+        stateLock.withLock { boundPort ?? configuredPort }
+    }
 
     private static let maxHeaderBytes = 32 * 1024
     private static let maxBodyBytes = 1 * 1024 * 1024
@@ -36,7 +41,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         tailscale: TailscaleHelper,
         handler: @escaping RequestHandler
     ) {
-        self.port = port
+        self.configuredPort = port
         self.tailscale = tailscale
         self.handler = handler
     }
@@ -64,7 +69,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
+        addr.sin_port = configuredPort.bigEndian
         addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
 
         let bindStatus = withUnsafePointer(to: &addr) { ptr in
@@ -75,16 +80,31 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         guard bindStatus == 0 else {
             let err = errno
             close(fd)
-            throw PeerAuthenticator.posixError(err, message: "bind(127.0.0.1:\(port)) failed")
+            throw PeerAuthenticator.posixError(err, message: "bind(127.0.0.1:\(configuredPort)) failed")
         }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let getsockStatus = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                getsockname(fd, saPtr, &boundLen)
+            }
+        }
+        guard getsockStatus == 0 else {
+            let err = errno
+            close(fd)
+            throw PeerAuthenticator.posixError(err, message: "getsockname(127.0.0.1:\(configuredPort)) failed")
+        }
+        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
 
         guard listen(fd, 64) == 0 else {
             let err = errno
             close(fd)
-            throw PeerAuthenticator.posixError(err, message: "listen(127.0.0.1:\(port)) failed")
+            throw PeerAuthenticator.posixError(err, message: "listen(127.0.0.1:\(assignedPort)) failed")
         }
 
         stateLock.lock()
+        boundPort = assignedPort
         listenFD = fd
         isRunning = true
         stateLock.unlock()
@@ -101,6 +121,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             return
         }
         isRunning = false
+        boundPort = nil
         let fd = listenFD
         listenFD = -1
         let activeConnections = Array(connections.values)
@@ -307,6 +328,29 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
 
             let params = rpcReq.params ?? [:]
+            if let ceilingErr = HardCeilingPolicy.checkControlOpCeiling(op) {
+                sendJSONError(
+                    fd: connection.fd,
+                    status: 403,
+                    reason: "Forbidden",
+                    code: ceilingErr.code,
+                    message: ceilingErr.message
+                )
+                return
+            }
+            if op == "tokens.create", let rawScopes = params["scopes"]?.arrayValue {
+                let requestedScopes = rawScopes.compactMap(\.stringValue)
+                if let ceilingErr = HardCeilingPolicy.checkHTTPTokenCreateScopes(requestedScopes) {
+                    sendJSONError(
+                        fd: connection.fd,
+                        status: 403,
+                        reason: "Forbidden",
+                        code: ceilingErr.code,
+                        message: ceilingErr.message
+                    )
+                    return
+                }
+            }
             if op == "pick.file" && params["open_fd"]?.boolValue == true {
                 sendJSONError(
                     fd: connection.fd,
@@ -367,7 +411,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             signingID: tsUser ?? peerInfo?.userLogin,
             cdHash: nil,
             signatureValid: false,
-            authMethod: .denied
+            authMethod: .denied,
+            transport: "http"
         )
     }
 
@@ -689,9 +734,9 @@ public final class HTTPBridgeServer: @unchecked Sendable {
 
     private static func httpStatus(for code: String) -> (Int, String) {
         switch code {
-        case "unauthorized":
+        case "unauthorized", "interpreter_requires_scoped_token":
             return (401, "Unauthorized")
-        case "scope_denied", "permission_denied", "forbidden", "approval_denied":
+        case "scope_denied", "permission_denied", "forbidden", "forbidden_by_ceiling", "approval_denied":
             return (403, "Forbidden")
         case "not_found":
             return (404, "Not Found")

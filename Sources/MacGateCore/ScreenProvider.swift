@@ -470,6 +470,7 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
 
         for entry in entries {
             entry.output.markStopped()
+            entry.ring.seal()
             Task {
                 let keptRing = entry.ring
                 try? await entry.stream.stopCapture()
@@ -486,6 +487,7 @@ public final class ScreenProvider: NSObject, @unchecked Sendable {
         }
 
         entry.output.markStopped()
+        entry.ring.seal()
         Task {
             let keptRing = entry.ring
             try? await entry.stream.stopCapture()

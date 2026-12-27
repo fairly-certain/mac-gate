@@ -53,6 +53,11 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics")
             ]
+        ),
+        .testTarget(
+            name: "MacGateTests",
+            dependencies: ["MacGateCore"],
+            path: "Tests/MacGateTests"
         )
     ]
 )

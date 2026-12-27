@@ -35,13 +35,81 @@ private final class RingLifetimeHolder: @unchecked Sendable {
     }
 }
 
-private struct HTTPBridgeState: Sendable {
+struct HTTPBridgeState: Sendable {
     var enabled: Bool
     var port: UInt16
     var tailscaleURL: String?
 }
 
-private final class GateRouterCore: Sendable {
+public enum HardCeilingPolicy {
+    /// Operations that mutate pause state or local security configuration.
+    /// Hard-blocked over every RPC transport (local socket, HTTP bridge, and MCP).
+    public static let forbiddenControlOps: Set<String> = [
+        "pause", "unpause", "resume",
+        "gate.pause", "gate.unpause", "gate.resume",
+        "config.set", "config.update", "config.write",
+        "settings.set", "settings.update", "settings.write",
+        "allow_all_local_users", "allow_file_write", "allowed_team_ids"
+    ]
+
+    /// Scopes that the remote/Tailscale HTTP bridge may never mint via `tokens.create`.
+    public static let httpForbiddenTokenScopes: Set<String> = [
+        "*", "automation", "files:write"
+    ]
+
+    /// Token-management operations that scoped `mgt_` tokens may never invoke.
+    public static let scopedTokenForbiddenOps: Set<String> = [
+        "tokens.create", "tokens.revoke", "tokens.update", "tokens.extend"
+    ]
+
+    public static func checkControlOpCeiling(_ op: String) -> GateError? {
+        let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if forbiddenControlOps.contains(normalized)
+            || normalized.hasPrefix("config.")
+            || normalized.hasPrefix("settings.")
+            || normalized.hasPrefix("pause.") {
+            return GateError(
+                code: "forbidden_by_ceiling",
+                message: "Operation '\(op)' is blocked by hard ceiling; pause state and security config can only be changed locally in the MacGate UI or config.json"
+            )
+        }
+        return nil
+    }
+
+    public static func checkScopedTokenAdminCeiling(op: String, caller: CallerIdentity) -> GateError? {
+        let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isScopedToken = caller.tokenID != nil
+            || (caller.authMethod == .token && caller.tokenName != nil && caller.tokenName != "root")
+        if isScopedToken && scopedTokenForbiddenOps.contains(normalized) {
+            return GateError(
+                code: "forbidden_by_ceiling",
+                message: "Scoped mgt_ tokens cannot create, revoke, update, or extend tokens"
+            )
+        }
+        if normalized == "tokens.update" || normalized == "tokens.extend" {
+            return GateError(
+                code: "forbidden_by_ceiling",
+                message: "Tokens cannot extend their own ttl_seconds or scopes over RPC"
+            )
+        }
+        return nil
+    }
+
+    public static func checkHTTPTokenCreateScopes(_ scopes: [String]) -> GateError? {
+        for raw in scopes {
+            let scope = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if httpForbiddenTokenScopes.contains(scope) || scope.hasPrefix("automation:") {
+                return GateError(
+                    code: "forbidden_by_ceiling",
+                    message: "HTTP bridge cannot mint tokens with forbidden scope '\(scope)' (wildcard '*', 'automation', and 'files:write' are local-only)"
+                )
+            }
+        }
+        return nil
+    }
+}
+
+final class GateRouterCore: Sendable {
     let authenticator: PeerAuthenticator
     let cameraProvider: CameraProvider
     let audioProvider: AudioProvider
@@ -58,6 +126,7 @@ private final class GateRouterCore: Sendable {
     let httpBridgePort: UInt16?
     let httpBridgeStateLock: OSAllocatedUnfairLock<HTTPBridgeState>
     let pauseLock: OSAllocatedUnfairLock<Bool>
+    let streamRegistry: ActiveStreamRegistry
     let onLog: @Sendable (RequestLogEntry) -> Void
     let onStreamCountChange: @Sendable () -> Void
     let onTokensChange: @Sendable () -> Void
@@ -79,6 +148,7 @@ private final class GateRouterCore: Sendable {
         httpBridgePort: UInt16?,
         httpBridgeStateLock: OSAllocatedUnfairLock<HTTPBridgeState>,
         pauseLock: OSAllocatedUnfairLock<Bool>,
+        streamRegistry: ActiveStreamRegistry = ActiveStreamRegistry(),
         onLog: @escaping @Sendable (RequestLogEntry) -> Void,
         onStreamCountChange: @escaping @Sendable () -> Void,
         onTokensChange: @escaping @Sendable () -> Void
@@ -99,6 +169,7 @@ private final class GateRouterCore: Sendable {
         self.httpBridgePort = httpBridgePort
         self.httpBridgeStateLock = httpBridgeStateLock
         self.pauseLock = pauseLock
+        self.streamRegistry = streamRegistry
         self.onLog = onLog
         self.onStreamCountChange = onStreamCountChange
         self.onTokensChange = onTokensChange
@@ -129,6 +200,8 @@ private final class GateRouterCore: Sendable {
             let now = MonotonicClock.uptimeNanoseconds()
             return Double(now >= startNs ? now - startNs : 0) / 1_000_000.0
         }
+
+        let redactedArgv = caller.commandLineArgs.map { PeerAuthenticator.redactCommandLineArgs($0) }
 
         func emitLogAndAudit(
             ok: Bool,
@@ -161,33 +234,24 @@ private final class GateRouterCore: Sendable {
                 target: targetSummary,
                 ok: ok,
                 errorCode: errorCode,
-                durationMs: durationMs
+                durationMs: durationMs,
+                parentPath: caller.parentPath,
+                teamID: caller.teamID,
+                signatureValid: caller.signatureValid,
+                argv: redactedArgv
             ))
         }
 
-        if isPaused {
-            let err = GateError(code: "paused", message: "MacGate is paused")
-            emitLogAndAudit(
-                ok: false,
-                detail: err.code,
-                errorCode: err.code,
-                authMethod: caller.authMethod,
-                tokenName: caller.tokenName,
-                signingID: caller.signingID
-            )
-            throw err
-        }
-
         let shouldConsume = (request.op != "status" && request.op != "stream.stop")
-        let authOutcome = authenticator.authorizeWithReason(
+        let authOutcome = authenticator.authorizeDetailed(
             caller: caller,
             providedToken: request.token,
-            consumeUse: shouldConsume
+            consumeUse: shouldConsume && !isPaused && HardCeilingPolicy.checkControlOpCeiling(request.op) == nil
         )
         let effectiveCaller = authOutcome.caller
         if effectiveCaller.authMethod == .denied {
             let err = GateError(
-                code: "unauthorized",
+                code: authOutcome.denialCode ?? "unauthorized",
                 message: authOutcome.denialReason ?? "Caller is not authorized"
             )
             emitLogAndAudit(
@@ -201,8 +265,65 @@ private final class GateRouterCore: Sendable {
             throw err
         }
 
+        // Hard ceiling: block pause/unpause/config mutations over every RPC transport (even while paused).
+        if let ceilingErr = HardCeilingPolicy.checkControlOpCeiling(request.op) {
+            emitLogAndAudit(
+                ok: false,
+                detail: ceilingErr.code,
+                errorCode: ceilingErr.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw ceilingErr
+        }
+
+        if isPaused {
+            let err = GateError(code: "paused", message: "MacGate is paused")
+            emitLogAndAudit(
+                ok: false,
+                detail: err.code,
+                errorCode: err.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw err
+        }
+
         if shouldConsume, effectiveCaller.tokenMaxUses != nil {
             onTokensChange()
+        }
+
+        // Hard ceiling: scoped mgt_ tokens can never mint, revoke, update, or extend tokens.
+        if let tokenCeilingErr = HardCeilingPolicy.checkScopedTokenAdminCeiling(op: request.op, caller: effectiveCaller) {
+            emitLogAndAudit(
+                ok: false,
+                detail: tokenCeilingErr.code,
+                errorCode: tokenCeilingErr.code,
+                authMethod: effectiveCaller.authMethod,
+                tokenName: effectiveCaller.tokenName,
+                signingID: effectiveCaller.signingID
+            )
+            throw tokenCeilingErr
+        }
+
+        // Hard ceiling: remote HTTP bridge cannot mint tokens with wildcard, automation, or files:write scopes.
+        if effectiveCaller.transport == "http",
+           request.op == "tokens.create",
+           let rawScopes = params["scopes"]?.arrayValue {
+            let requestedScopes = rawScopes.compactMap(\.stringValue)
+            if let httpCeilingErr = HardCeilingPolicy.checkHTTPTokenCreateScopes(requestedScopes) {
+                emitLogAndAudit(
+                    ok: false,
+                    detail: httpCeilingErr.code,
+                    errorCode: httpCeilingErr.code,
+                    authMethod: effectiveCaller.authMethod,
+                    tokenName: effectiveCaller.tokenName,
+                    signingID: effectiveCaller.signingID
+                )
+                throw httpCeilingErr
+            }
         }
 
         if !ScopePolicy.allows(grantedScopes: effectiveCaller.grantedScopes, required: requiredScope) {
@@ -250,7 +371,8 @@ private final class GateRouterCore: Sendable {
                 try await approvalGate.requestApproval(
                     callerLabel: effectiveCaller.tokenName ?? effectiveCaller.processName,
                     op: request.op,
-                    targetSummary: targetSummary
+                    targetSummary: targetSummary,
+                    callerLineage: ApprovalGate.formatCallerLineage(effectiveCaller)
                 )
             } catch let error as GateError {
                 emitLogAndAudit(
@@ -629,12 +751,36 @@ private final class GateRouterCore: Sendable {
                 writer: writer
             )
             let holder = RingLifetimeHolder(started.ring)
+            let streamID = started.stream.streamID
             let originalStop = started.stream.stop
             let notifyStreamChange = onStreamCountChange
-            let wrappedStream = StreamAttachment(streamID: started.stream.streamID) {
-                originalStop()
-                withExtendedLifetime(holder) {}
-                notifyStreamChange()
+            let registry = self.streamRegistry
+            let ownerHash = authenticator.tokenStore.tokenHash(forID: caller.tokenID)
+            registry.register(
+                streamID: streamID,
+                kind: "camera",
+                tokenID: caller.tokenID,
+                tokenHash: ownerHash,
+                tokenName: caller.tokenName
+            ) { reason in
+                // Seal synchronously so zero further frames enter shared memory.
+                holder.ring.seal()
+                // Run socket abort/write and capture teardown asynchronously so Pause never blocks @MainActor.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if reason == "token_revoked" || reason == "paused" {
+                        writer.abort(withEvent: [
+                            "event": .string("stream_stopped"),
+                            "stream_id": .string(streamID),
+                            "reason": .string(reason)
+                        ])
+                    }
+                    originalStop()
+                    withExtendedLifetime(holder) {}
+                    notifyStreamChange()
+                }
+            }
+            let wrappedStream = StreamAttachment(streamID: streamID) {
+                _ = registry.abort(streamID: streamID, reason: "stopped")
             }
             onStreamCountChange()
             return RouteResult(
@@ -721,12 +867,36 @@ private final class GateRouterCore: Sendable {
                 writer: writer
             )
             let holder = RingLifetimeHolder(started.ring)
+            let streamID = started.stream.streamID
             let originalStop = started.stream.stop
             let notifyStreamChange = onStreamCountChange
-            let wrappedStream = StreamAttachment(streamID: started.stream.streamID) {
-                originalStop()
-                withExtendedLifetime(holder) {}
-                notifyStreamChange()
+            let registry = self.streamRegistry
+            let ownerHash = authenticator.tokenStore.tokenHash(forID: caller.tokenID)
+            registry.register(
+                streamID: streamID,
+                kind: "screen",
+                tokenID: caller.tokenID,
+                tokenHash: ownerHash,
+                tokenName: caller.tokenName
+            ) { reason in
+                // Seal synchronously so zero further frames enter shared memory.
+                holder.ring.seal()
+                // Run socket abort/write and capture teardown asynchronously so Pause never blocks @MainActor.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if reason == "token_revoked" || reason == "paused" {
+                        writer.abort(withEvent: [
+                            "event": .string("stream_stopped"),
+                            "stream_id": .string(streamID),
+                            "reason": .string(reason)
+                        ])
+                    }
+                    originalStop()
+                    withExtendedLifetime(holder) {}
+                    notifyStreamChange()
+                }
+            }
+            let wrappedStream = StreamAttachment(streamID: streamID) {
+                _ = registry.abort(streamID: streamID, reason: "stopped")
             }
             onStreamCountChange()
             return RouteResult(
@@ -746,11 +916,29 @@ private final class GateRouterCore: Sendable {
             let source = params["source"]?.stringValue ?? "mic"
             let seconds = params["seconds"]?.doubleValue ?? 3.0
             let sampleRate = params["sample_rate"]?.intValue
+            let audioStreamID = UUID().uuidString.lowercased()
+            let registry = self.streamRegistry
+            let ownerHash = authenticator.tokenStore.tokenHash(forID: caller.tokenID)
+            defer {
+                registry.unregister(streamID: audioStreamID)
+            }
             let res = try await audioProvider.record(
                 source: source,
                 seconds: seconds,
                 sampleRate: sampleRate
-            )
+            ) { cancelRecording in
+                registry.register(
+                    streamID: audioStreamID,
+                    kind: "audio",
+                    tokenID: caller.tokenID,
+                    tokenHash: ownerHash,
+                    tokenName: caller.tokenName
+                ) { reason in
+                    // Do not abort the socket directly: audio.record has not sent an initial response
+                    // yet, so cancelling lets it return a normal structured JSON error envelope.
+                    cancelRecording(reason)
+                }
+            }
             return RouteResult(result: res.metadata, binaryPayload: res.wav)
 
         case "ax.focused":
@@ -1022,10 +1210,21 @@ private final class GateRouterCore: Sendable {
         case "tokens.revoke":
             let name = params["name"]?.stringValue
             let id = params["id"]?.stringValue
-            let count = try authenticator.tokenStore.revokeToken(name: name, id: id)
+            let revokedRecords = try authenticator.tokenStore.revokeTokenRecords(name: name, id: id)
+            let revokedIDs = Set(revokedRecords.map(\.id))
+            let revokedHashes = Set(revokedRecords.map(\.tokenHash))
+            let abortedStreams = streamRegistry.abortMatching(
+                tokenIDs: revokedIDs,
+                tokenHashes: revokedHashes,
+                reason: "token_revoked"
+            )
             onTokensChange()
+            if abortedStreams > 0 {
+                onStreamCountChange()
+            }
             return RouteResult(result: .object([
-                "revoked_count": .int(Int64(count))
+                "revoked_count": .int(Int64(revokedRecords.count)),
+                "aborted_streams": .int(Int64(abortedStreams))
             ]))
 
         default:
@@ -1175,6 +1374,7 @@ public final class GateAppModel: ObservableObject {
         initialState: HTTPBridgeState(enabled: false, port: 7337, tailscaleURL: nil)
     )
     private let pauseLock = OSAllocatedUnfairLock(initialState: false)
+    private let streamRegistry = ActiveStreamRegistry()
 
     private var authenticator: PeerAuthenticator?
     private var server: SocketServer?
@@ -1224,6 +1424,7 @@ public final class GateAppModel: ObservableObject {
                 httpBridgePort: auth.config.enableHTTPBridge ? configuredHTTPPort : nil,
                 httpBridgeStateLock: httpBridgeStateLock,
                 pauseLock: pauseLock,
+                streamRegistry: streamRegistry,
                 onLog: { [weak self] entry in
                     Task { @MainActor [weak self] in
                         self?.appendLog(entry)
@@ -1325,19 +1526,38 @@ public final class GateAppModel: ObservableObject {
         server?.stop()
         server = nil
 
+        _ = streamRegistry.abortAll(reason: "stopped")
         cameraProvider.stopAllStreams()
         screenProvider.stopAllStreams()
+        audioProvider.stopAllRecordings(reason: "stopped")
 
         isRunning = false
         updateStreamCounts()
     }
 
-    public func togglePause() {
-        let next = pauseLock.withLock { state -> Bool in
-            state.toggle()
-            return state
+    public func setPaused(_ paused: Bool) {
+        pauseLock.withLock { $0 = paused }
+        isPaused = paused
+        if paused {
+            // Seals rings and dispatches socket/teardown callbacks without blocking @MainActor.
+            _ = streamRegistry.abortAll(reason: "paused")
+            let cam = cameraProvider
+            let scr = screenProvider
+            let aud = audioProvider
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                cam.stopAllStreams()
+                scr.stopAllStreams()
+                aud.stopAllRecordings(reason: "paused")
+                Task { @MainActor [weak self] in
+                    self?.updateStreamCounts()
+                }
+            }
         }
-        isPaused = next
+    }
+
+    public func togglePause() {
+        let next = pauseLock.withLock { !$0 }
+        setPaused(next)
     }
 
     public func refreshPermissions() {
@@ -1462,9 +1682,15 @@ public final class GateAppModel: ObservableObject {
     public func revokeScopedToken(id: String) {
         guard let authenticator else { return }
         do {
-            _ = try authenticator.tokenStore.revokeToken(name: nil, id: id)
+            let revokedRecords = try authenticator.tokenStore.revokeTokenRecords(name: nil, id: id)
+            _ = streamRegistry.abortMatching(
+                tokenIDs: Set(revokedRecords.map(\.id)),
+                tokenHashes: Set(revokedRecords.map(\.tokenHash)),
+                reason: "token_revoked"
+            )
             lastError = nil
             refreshTokens()
+            updateStreamCounts()
         } catch {
             lastError = error.localizedDescription
         }

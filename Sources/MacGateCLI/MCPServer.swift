@@ -759,6 +759,18 @@ final class MCPServer {
         }
     }
 
+    private static func toolAnnotations(
+        readOnly: Bool,
+        destructive: Bool,
+        idempotent: Bool
+    ) -> [String: Bool] {
+        [
+            "readOnlyHint": readOnly,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent
+        ]
+    }
+
     private static func schema(
         properties: [String: Any] = [:],
         required: [String] = []
@@ -777,16 +789,19 @@ final class MCPServer {
         [
             [
                 "name": "macgate_status",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "Return MacGate daemon status, caller identity, active streams, and macOS TCC permission states.",
                 "inputSchema": schema()
             ],
             [
                 "name": "macgate_camera_list",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "List available video capture devices on the Mac.",
                 "inputSchema": schema()
             ],
             [
                 "name": "macgate_camera_snap",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Capture a JPEG snapshot from the Mac camera. Returns an image content block unless output_path is specified.",
                 "inputSchema": schema(properties: [
                     "device_id": ["type": "string", "description": "Optional AVCaptureDevice unique ID."],
@@ -796,11 +811,13 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_screen_displays",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "List connected displays and visible windows.",
                 "inputSchema": schema()
             ],
             [
                 "name": "macgate_screen_snap",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Capture a screenshot of a display or window. Returns an image content block unless output_path is specified.",
                 "inputSchema": schema(properties: [
                     "display_id": ["type": "integer", "description": "Optional CGDirectDisplayID."],
@@ -812,11 +829,13 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_audio_devices",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "List available audio input devices on the Mac.",
                 "inputSchema": schema()
             ],
             [
                 "name": "macgate_audio_record",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Record microphone or system audio to a 16-bit PCM WAV file and return its path and level metadata.",
                 "inputSchema": schema(properties: [
                     "source": ["type": "string", "enum": ["mic", "system"], "description": "Audio source (default mic)."],
@@ -827,6 +846,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_focused",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "Inspect the frontmost application, focused window, focused element, and bounded Accessibility UI tree.",
                 "inputSchema": schema(properties: [
                     "max_depth": ["type": "integer", "description": "Maximum UI tree depth (default 4)."],
@@ -835,6 +855,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_windows",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "List visible windows across running applications via Accessibility.",
                 "inputSchema": schema(properties: [
                     "max_apps": ["type": "integer", "description": "Maximum running apps to scan (default 20)."]
@@ -842,6 +863,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_click",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Synthesise a mouse click at screen coordinates via CGEvent.",
                 "inputSchema": schema(
                     properties: [
@@ -855,6 +877,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_type",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Type UTF-8 text into the focused UI element via CGEvent.",
                 "inputSchema": schema(
                     properties: [
@@ -866,6 +889,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_hotkey",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Press a keyboard shortcut combo (modifiers: cmd, ctrl, opt, shift).",
                 "inputSchema": schema(
                     properties: [
@@ -877,6 +901,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_ax_action",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Perform a safe logged Accessibility action (raise window or press button).",
                 "inputSchema": schema(
                     properties: [
@@ -891,6 +916,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_automation_run",
+                "annotations": toolAnnotations(readOnly: false, destructive: true, idempotent: false),
                 "description": "Run AppleScript via NSAppleScript and return its output and duration.",
                 "inputSchema": schema(
                     properties: [
@@ -903,6 +929,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_files_list",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "List directory entries on the Mac via MacGate.",
                 "inputSchema": schema(
                     properties: [
@@ -914,6 +941,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_files_read",
+                "annotations": toolAnnotations(readOnly: true, destructive: false, idempotent: true),
                 "description": "Read a file from the Mac via MacGate. Returns UTF-8 text or base64 with is_base64 indicator.",
                 "inputSchema": schema(
                     properties: [
@@ -926,6 +954,7 @@ final class MCPServer {
             ],
             [
                 "name": "macgate_pick_file",
+                "annotations": toolAnnotations(readOnly: false, destructive: false, idempotent: false),
                 "description": "Show a native macOS Powerbox file/folder picker (NSOpenPanel) without requiring Full Disk Access. Returns chosen paths or cancelled=true.",
                 "inputSchema": schema(properties: [
                     "prompt": ["type": "string", "description": "Optional prompt label shown in the picker button/title."],
