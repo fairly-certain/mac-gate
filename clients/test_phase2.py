@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import shutil
@@ -275,7 +276,7 @@ def main() -> int:
             base_cmd.extend(["--socket", args.socket])
 
         proc_status = subprocess.run(
-            base_cmd + ["status", "--json"],
+            [*base_cmd, "status", "--json"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -288,7 +289,7 @@ def main() -> int:
 
         cli_cam_path = tmp_dir / "cli_cam.jpg"
         proc_cam = subprocess.run(
-            base_cmd + ["camera", "snap", "-o", str(cli_cam_path)],
+            [*base_cmd, "camera", "snap", "-o", str(cli_cam_path)],
             capture_output=True,
             text=True,
             timeout=20,
@@ -301,7 +302,7 @@ def main() -> int:
 
         cli_read_path = tmp_dir / "cli_read.txt"
         proc_read = subprocess.run(
-            base_cmd + ["files", "read", str(allowed_file), "-o", str(cli_read_path)],
+            [*base_cmd, "files", "read", str(allowed_file), "-o", str(cli_read_path)],
             capture_output=True,
             text=True,
             timeout=15,
@@ -312,7 +313,7 @@ def main() -> int:
         print(f"  macgate files read ok ({len(allowed_payload)} bytes)")
 
         mcp_proc = subprocess.Popen(
-            base_cmd + ["mcp"],
+            [*base_cmd, "mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -396,10 +397,8 @@ def main() -> int:
             try:
                 with MacGateClient(socket_path=args.socket) as cleanup_client:
                     for tok_id in created_token_ids:
-                        try:
+                        with contextlib.suppress(Exception):
                             cleanup_client.request("tokens.revoke", {"id": tok_id})
-                        except Exception:
-                            pass
             except Exception:
                 pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -413,4 +412,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from exc

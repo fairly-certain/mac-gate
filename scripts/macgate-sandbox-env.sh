@@ -178,6 +178,7 @@ if [[ "$EXEC_MODE" -eq 0 ]]; then
 fi
 
 REVOKED=0
+# shellcheck disable=SC2329 # Invoked via EXIT/INT/TERM traps below.
 cleanup() {
     if [[ "$REVOKED" -eq 0 && -n "$TOKEN_ID" ]]; then
         REVOKED=1

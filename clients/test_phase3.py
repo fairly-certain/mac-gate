@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -495,7 +496,7 @@ def main() -> int:
         print("\n[4/4] macgate_universal.py CLI over HTTP")
         cli_base = [sys.executable, str(UNIVERSAL_SCRIPT), "--url", http_url, "--token", http_tok]
 
-        p_st = subprocess.run(cli_base + ["status", "--json"], capture_output=True, text=True, timeout=15, check=False)
+        p_st = subprocess.run([*cli_base, "status", "--json"], capture_output=True, text=True, timeout=15, check=False)
         _assert(p_st.returncode == 0, f"universal status failed: {p_st.stderr}")
         cli_st = json.loads(p_st.stdout)
         _assert(
@@ -506,7 +507,7 @@ def main() -> int:
 
         cam_out = tmp_dir / "universal_cam.jpg"
         p_cam = subprocess.run(
-            cli_base + ["camera", "snap", "-o", str(cam_out)], capture_output=True, text=True, timeout=20, check=False
+            [*cli_base, "camera", "snap", "-o", str(cam_out)], capture_output=True, text=True, timeout=20, check=False
         )
         _assert(p_cam.returncode == 0, f"universal camera snap failed: {p_cam.stderr}")
         cam_data = cam_out.read_bytes()
@@ -515,7 +516,7 @@ def main() -> int:
 
         read_out = tmp_dir / "universal_read.txt"
         p_rd = subprocess.run(
-            cli_base + ["files", "read", str(allowed_file), "-o", str(read_out)],
+            [*cli_base, "files", "read", str(allowed_file), "-o", str(read_out)],
             capture_output=True,
             text=True,
             timeout=15,
@@ -541,10 +542,8 @@ def main() -> int:
             try:
                 with MacGateClient(socket_path=args.socket) as cleanup_client:
                     for tok_id in created_token_ids:
-                        try:
+                        with contextlib.suppress(Exception):
                             cleanup_client.request("tokens.revoke", {"id": tok_id})
-                        except Exception:
-                            pass
             except Exception:
                 pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -558,4 +557,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from exc

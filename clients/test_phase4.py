@@ -15,6 +15,7 @@ Exercises:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import stat
@@ -533,10 +534,8 @@ def main() -> int:
             try:
                 with MacGateClient(socket_path=args.socket) as cleanup_client:
                     for tok_id in created_token_ids:
-                        try:
+                        with contextlib.suppress(Exception):
                             cleanup_client.request("tokens.revoke", {"id": tok_id})
-                        except Exception:
-                            pass
             except Exception:
                 pass
 
@@ -549,4 +548,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from exc

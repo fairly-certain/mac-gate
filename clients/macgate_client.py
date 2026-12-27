@@ -98,7 +98,7 @@ class MacGateClient:
         self._buffer = bytearray()
         self._next_id = 1
 
-    def connect(self) -> "MacGateClient":
+    def connect(self) -> MacGateClient:
         if self._sock is not None:
             return self
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -116,7 +116,7 @@ class MacGateClient:
                 self._sock = None
                 self._buffer.clear()
 
-    def __enter__(self) -> "MacGateClient":
+    def __enter__(self) -> MacGateClient:
         return self.connect()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -373,7 +373,7 @@ class ShmRingReader:
                 os.close(self._fd)
                 self._fd = -1
 
-    def __enter__(self) -> "ShmRingReader":
+    def __enter__(self) -> ShmRingReader:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:

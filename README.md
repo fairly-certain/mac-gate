@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/fairly-certain/mac-gate/actions/workflows/ci.yml"><img src="https://github.com/fairly-certain/mac-gate/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2B2E33.svg" alt="Licence: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux%20client-2B2E33.svg" alt="Platform: macOS 15+ | Linux client">
+  <img src="https://img.shields.io/badge/platform-macOS%2026%2B%20%7C%20Linux%20client-2B2E33.svg" alt="Platform: macOS 26+ | Linux client">
   <img src="https://img.shields.io/badge/swift-6-2B2E33.svg" alt="Swift 6">
 </p>
 
@@ -58,7 +58,7 @@ flowchart LR
 
 ### Prerequisites (macOS Host)
 
-1. **macOS 15 (Sequoia) or newer** (Apple Silicon or Intel).
+1. **macOS 26 (Tahoe) or newer** (Apple Silicon or Intel).
 2. **Xcode** (Swift 6 toolchain) with a **valid, non-expired Apple signing certificate** (`Developer ID Application` or a free `Apple Development` certificate via **Xcode -> Settings -> Accounts**).
    - *Why signing matters:* macOS binds TCC grants to a stable code signature and app bundle path. Ad-hoc signing (`codesign -s -`) generates a new identity on every build and wipes your permissions.
 3. Optional for remote Linux / cross-machine access: **Tailscale** installed and signed in on both the Mac and remote machine(s).

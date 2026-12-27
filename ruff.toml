@@ -1,0 +1,5 @@
+# Keep `ruff check clients/` consistent across Ruff versions and hosts.
+target-version = "py312"
+
+[lint]
+select = ["F", "W", "I", "B", "UP", "SIM", "RUF"]

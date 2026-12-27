@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import stat
@@ -42,16 +43,14 @@ def _pick_default_file() -> tuple[Path, bool]:
         except OSError:
             continue
 
-    tmp = tempfile.NamedTemporaryFile(
+    with tempfile.NamedTemporaryFile(
         prefix="macgate-fd-test-",
         suffix=".txt",
         delete=False,
-    )
-    try:
+    ) as tmp:
         tmp.write(b"MacGate SCM_RIGHTS file descriptor verification payload\n" * 64)
-    finally:
-        tmp.close()
-    return Path(tmp.name), True
+        tmp_name = tmp.name
+    return Path(tmp_name), True
 
 
 def _read_all_from_fd(fd: int) -> tuple[os.stat_result, bytes, float]:
@@ -185,10 +184,8 @@ def main() -> int:
                 )
     finally:
         if cleanup_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 cleanup_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     print("\nPASS: Test 2 completed cleanly.")
     return 0
@@ -199,4 +196,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from exc
